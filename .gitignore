@@ -1,0 +1,10 @@
+# 忽略编译产物
+/build/
+/install/
+/log/
+
+# 忽略 src/ 下所有包，仅保留 gantry_arm
+/src/*
+!/src/gantry_arm/
+!/src/gantry_arm_moveit_config/
+

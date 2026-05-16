@@ -1,0 +1,1 @@
+controller_joint_names: ['', 'base_gantry', 'gantry_virtual', 'virtual_gantry', 'arm_1', 'arm_2', 'arm_3', 'arm_4', 'arm_5', 'arm_torch', ]

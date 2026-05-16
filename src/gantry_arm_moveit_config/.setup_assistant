@@ -1,0 +1,25 @@
+moveit_setup_assistant_config:
+  urdf:
+    package: gantry_arm
+    relative_path: urdf/gantry_arm.urdf
+  srdf:
+    relative_path: config/gantry_arm.srdf
+  package_settings:
+    author_name: jie
+    author_email: 2587618709@qq.com
+    generated_timestamp: 1778836168
+  control_xacro:
+    command:
+      - position
+    state:
+      - position
+      - velocity
+  modified_urdf:
+    xacros:
+      - control_xacro
+  control_xacro:
+    command:
+      - position
+    state:
+      - position
+      - velocity

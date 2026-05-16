@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="gantry_arm">
+    <xacro:arg name="initial_positions_file" default="initial_positions.yaml" />
+
+    <!-- Import gantry_arm urdf file -->
+    <xacro:include filename="$(find gantry_arm)/urdf/gantry_arm.urdf" />
+
+    <!-- Import control_xacro -->
+    <xacro:include filename="gantry_arm.ros2_control.xacro" />
+
+
+    <xacro:gantry_arm_ros2_control name="FakeSystem" initial_positions_file="$(arg initial_positions_file)"/>
+
+</robot>

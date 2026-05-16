@@ -1,0 +1,639 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- This URDF was automatically created by SolidWorks to URDF Exporter! Originally created by Stephen Brawner (brawner@gmail.com) 
+     Commit Version: 1.6.0-4-g7f85cfe  Build Version: 1.6.7995.38578
+     For more information, please see http://wiki.ros.org/sw_urdf_exporter -->
+<robot
+  name="gantry_arm">
+  <link
+    name="base_link">
+    <inertial>
+      <origin
+        xyz="1.75 1.11022302462516E-16 2.40192307692308"
+        rpy="0 0 0" />
+      <mass
+        value="2275" />
+      <inertia
+        ixx="2409.48637820513"
+        ixy="-3.28854420546719E-14"
+        ixz="-2.38911454722221E-12"
+        iyy="15832.0957532051"
+        iyz="-5.72186795807418E-14"
+        izz="13469.0572916667" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/base_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/base_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link
+    name="gantry_link_1">
+    <inertial>
+      <origin
+        xyz="1.85 0 -5.55111512312578E-17"
+        rpy="0 0 0" />
+      <mass
+        value="453.25" />
+      <inertia
+        ixx="9.25385416666666"
+        ixy="2.20063787798821E-30"
+        ixz="4.3787552293239E-32"
+        iyy="521.709635416667"
+        iyz="-5.78241158658933E-17"
+        izz="521.709635416667" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/gantry_link_1.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/gantry_link_1.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="base_gantry"
+    type="prismatic">
+    <origin
+      xyz="-1.9192 -0.175 3.525"
+      rpy="1.5708 0 1.5708" />
+    <parent
+      link="base_link" />
+    <child
+      link="gantry_link_1" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-1"
+      upper="8"
+      effort="8000"
+      velocity="0.5" />
+  </joint>
+  <link
+    name="gantry_link_2">
+    <inertial>
+      <origin
+        xyz="0 4.44089209850063E-16 -0.0980115550141747"
+        rpy="0 0 0" />
+      <mass
+        value="1.9218940952332" />
+      <inertia
+        ixx="0.00830915851874691"
+        ixy="1.13732261479997E-19"
+        ixz="4.19224840027731E-19"
+        iyy="0.00729820779187454"
+        iyz="1.69919053310719E-20"
+        izz="0.00329921709737062" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/gantry_link_2.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.792156862745098 0.819607843137255 0.933333333333333 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/gantry_link_2.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="gantry_virtual"
+    type="prismatic">
+    <origin
+      xyz="1.1882 0.233 0.058156"
+      rpy="0 -1.5708 0" />
+    <parent
+      link="gantry_link_1" />
+    <child
+      link="gantry_link_2" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="0"
+      upper="3"
+      effort="4000"
+      velocity="0.5" />
+  </joint>
+  <link
+    name="gantry_link_3">
+    <inertial>
+      <origin
+        xyz="-4.44089209850063E-16 -2.22044604925031E-16 1.9"
+        rpy="0 0 0" />
+      <mass
+        value="465.5" />
+      <inertia
+        ixx="564.903645833333"
+        ixy="9.13389734217699E-17"
+        ixz="-4.3483735131152E-15"
+        iyy="564.903645833333"
+        iyz="-8.32667268468865E-16"
+        izz="9.50395833333333" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/gantry_link_3.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/gantry_link_3.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="virtual_gantry"
+    type="prismatic">
+    <origin
+      xyz="0.29184 2.0514 -2.3325"
+      rpy="1.5708 -1.5708 0" />
+    <parent
+      link="gantry_link_2" />
+    <child
+      link="gantry_link_3" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-2"
+      upper="2"
+      effort="4000"
+      velocity="0.5" />
+  </joint>
+  <link
+    name="arm_base">
+    <inertial>
+      <origin
+        xyz="0.00193246004222347 0.00144506861870741 0.0543987550526999"
+        rpy="0 0 0" />
+      <mass
+        value="6.75398749281759" />
+      <inertia
+        ixx="0.0342356817572914"
+        ixy="1.60241871873626E-05"
+        ixz="0.000945301967157069"
+        iyy="0.0441590004962653"
+        iyz="3.86768984413376E-05"
+        izz="0.0623468447847528" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/arm_base.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.592156862745098 0.666666666666667 0.682352941176471 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/arm_base.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="gantry_arm"
+    type="fixed">
+    <origin
+      xyz="0 0 3.8"
+      rpy="0 0 0" />
+    <parent
+      link="gantry_link_3" />
+    <child
+      link="arm_base" />
+    <axis
+      xyz="0 0 0" />
+  </joint>
+  <link
+    name="arm_link_1">
+    <inertial>
+      <origin
+        xyz="-0.00734021829298825 -0.0014078577981671 0.146442640795615"
+        rpy="0 0 0" />
+      <mass
+        value="8.9741281882255" />
+      <inertia
+        ixx="0.0779961024834789"
+        ixy="0.000927476585067166"
+        ixz="0.0137398644169751"
+        iyy="0.0733288731087144"
+        iyz="0.00263144717303278"
+        izz="0.0372936629102794" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/arm_link_1.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.792156862745098 0.819607843137255 0.933333333333333 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/arm_link_1.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="arm_1"
+    type="revolute">
+    <origin
+      xyz="-0.005 0 0.13"
+      rpy="0 0 0" />
+    <parent
+      link="arm_base" />
+    <child
+      link="arm_link_1" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-3.1416"
+      upper="3.1416"
+      effort="300"
+      velocity="2.5" />
+  </joint>
+  <link
+    name="arm_link_2">
+    <inertial>
+      <origin
+        xyz="-0.041910422526242 -0.331958528330099 0.0923577176193278"
+        rpy="0 0 0" />
+      <mass
+        value="14.8684927220252" />
+      <inertia
+        ixx="0.266619062695076"
+        ixy="-0.0279114013730049"
+        ixz="0.000175186146333488"
+        iyy="0.0492878225046913"
+        iyz="0.00139846150270736"
+        izz="0.266621891518805" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/arm_link_2.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.592156862745098 0.666666666666667 0.682352941176471 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/arm_link_2.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="arm_2"
+    type="revolute">
+    <origin
+      xyz="-0.098205 -0.01886 0.22003"
+      rpy="-1.5708 0 1.76" />
+    <parent
+      link="arm_link_1" />
+    <child
+      link="arm_link_2" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-3.1416"
+      upper="3.1416"
+      effort="300"
+      velocity="2.5" />
+  </joint>
+  <link
+    name="arm_link_3">
+    <inertial>
+      <origin
+        xyz="0.0302901487590305 0.0427197635633454 0.0845164830234513"
+        rpy="0 0 0" />
+      <mass
+        value="4.06259235347859" />
+      <inertia
+        ixx="0.0202969881842932"
+        ixy="-0.00714530604633851"
+        ixz="-0.00320253885826788"
+        iyy="0.0152873381365583"
+        iyz="-0.00451522258128983"
+        izz="0.0246794233197986" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/arm_link_3.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.792156862745098 0.819607843137255 0.933333333333333 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/arm_link_3.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="arm_3"
+    type="revolute">
+    <origin
+      xyz="-0.095248 -0.75397 0.005"
+      rpy="3.1416 0 -3.1416" />
+    <parent
+      link="arm_link_2" />
+    <child
+      link="arm_link_3" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-3.1416"
+      upper="3.1416"
+      effort="300"
+      velocity="2.5" />
+  </joint>
+  <link
+    name="arm_link_4">
+    <inertial>
+      <origin
+        xyz="-0.00266957766247256 -0.00197590057436137 0.201178475432434"
+        rpy="0 0 0" />
+      <mass
+        value="4.10345276902284" />
+      <inertia
+        ixx="0.0394756026254146"
+        ixy="5.70032696335806E-05"
+        ixz="0.0030701458913081"
+        iyy="0.0394415601474114"
+        iyz="0.0022709075143031"
+        izz="0.00645736236785094" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/arm_link_4.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.592156862745098 0.666666666666667 0.682352941176471 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/arm_link_4.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="arm_4"
+    type="revolute">
+    <origin
+      xyz="0.11627 0.16396 0.105"
+      rpy="-0.95397 1.5708 0" />
+    <parent
+      link="arm_link_3" />
+    <child
+      link="arm_link_4" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-2.4174"
+      upper="3.6912"
+      effort="300"
+      velocity="2.5" />
+  </joint>
+  <link
+    name="arm_link_5">
+    <inertial>
+      <origin
+        xyz="-0.00019002952949565 0.00946039185646463 0.0650993728533384"
+        rpy="0 0 0" />
+      <mass
+        value="1.7187557090057" />
+      <inertia
+        ixx="0.00342791712405183"
+        ixy="2.68888296135862E-05"
+        ixz="-2.03198660691321E-05"
+        iyy="0.0024360555083817"
+        iyz="0.000735396387614275"
+        izz="0.00332765338186628" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/arm_link_5.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/arm_link_5.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="arm_5"
+    type="revolute">
+    <origin
+      xyz="-0.059251 -0.04383 0.339"
+      rpy="1.5708 -0.51815 -0.9339" />
+    <parent
+      link="arm_link_4" />
+    <child
+      link="arm_link_5" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-0.4587"
+      upper="5.65"
+      effort="300"
+      velocity="2.5" />
+  </joint>
+  <link
+    name="torch">
+    <inertial>
+      <origin
+        xyz="-0.00021133242412219 -0.000113717791232038 0.0560900192507153"
+        rpy="0 0 0" />
+      <mass
+        value="0.543820195667383" />
+      <inertia
+        ixx="0.000727909979298208"
+        ixy="-1.29768178740411E-06"
+        ixz="1.29656503087074E-05"
+        iyy="0.000727732223963929"
+        iyz="4.07527639790577E-06"
+        izz="0.000545132853203473" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/torch.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://gantry_arm/meshes/torch.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="arm_torch"
+    type="revolute">
+    <origin
+      xyz="0.0020304 -0.072972 0.0763"
+      rpy="-1.5708 0.075773 -3.1138" />
+    <parent
+      link="arm_link_5" />
+    <child
+      link="torch" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-4.8745"
+      upper="1.2342"
+      effort="300"
+      velocity="2.5" />
+  </joint>
+  <link
+    name="eef">
+
+  </link>
+  <joint
+    name="virtualjointatend"
+    type="fixed">
+    <origin
+      xyz="-0.047914 -0.014293 0.2906"
+      rpy="-0.4124 -0.33236 1.2199" />
+    <parent
+      link="torch" />
+    <child
+      link="eef" />
+    <axis
+      xyz="0 0 0" />
+  </joint>
+</robot>
