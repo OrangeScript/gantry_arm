@@ -7,4 +7,4 @@
 /src/*
 !/src/gantry_arm/
 !/src/gantry_arm_moveit_config/
-
+!/src/proj/

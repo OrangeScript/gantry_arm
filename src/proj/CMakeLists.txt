@@ -1,0 +1,69 @@
+cmake_minimum_required(VERSION 3.8)
+project(proj)
+
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+# find dependencies
+find_package(ament_cmake REQUIRED)
+find_package(moveit_ros_planning_interface REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(moveit_msgs REQUIRED)
+find_package(moveit_visual_tools REQUIRED)
+find_package(geometric_shapes REQUIRED)
+find_package(shape_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(Eigen3 REQUIRED)
+
+
+add_executable(cartesian_node src/cartesian_execution_node.cpp)
+add_executable(add_stl_node src/add_stl_node.cpp)
+add_executable(waypoint_pub_node src/waypoint_pub_node.cpp)
+# 链接库
+ament_target_dependencies(add_stl_node
+  rclcpp
+  moveit_ros_planning_interface
+  geometric_shapes
+  shape_msgs
+)
+ament_target_dependencies(waypoint_pub_node 
+  rclcpp 
+  geometry_msgs
+  tf2           # <--- 加上这个
+)
+ament_target_dependencies(
+  cartesian_node
+  "moveit_ros_planning_interface"
+  "rclcpp"
+  "moveit_msgs"
+  "moveit_visual_tools"
+)
+
+install(DIRECTORY meshes DESTINATION share/${PROJECT_NAME})
+install(TARGETS
+  add_stl_node
+  DESTINATION lib/${PROJECT_NAME}
+)
+install(TARGETS
+  waypoint_pub_node
+  DESTINATION lib/${PROJECT_NAME}
+)
+install(TARGETS cartesian_node
+  DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY launch
+  DESTINATION share/${PROJECT_NAME}
+)
+if(BUILD_TESTING)
+  find_package(ament_lint_auto REQUIRED)
+  # the following line skips the linter which checks for copyrights
+  # comment the line when a copyright and license is added to all source files
+  set(ament_cmake_copyright_FOUND TRUE)
+  # the following line skips cpplint (only works in a git repo)
+  # comment the line when this package is in a git repo and when
+  # a copyright and license is added to all source files
+  set(ament_cmake_cpplint_FOUND TRUE)
+  ament_lint_auto_find_test_dependencies()
+endif()
+
+ament_package()
