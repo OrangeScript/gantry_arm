@@ -93,9 +93,11 @@ public:
     pose_reference_frame_ = getOrDeclareParameter<std::string>("pose_reference_frame", "world");
 
     // 这几项参数决定 MTC 任务本身的求解规模和鲁棒性。
-    num_roll_samples_ = getOrDeclareParameter<int>("num_roll_samples", 6);
-    max_solutions_ = getOrDeclareParameter<int>("max_solutions", 8);
-    stage_timeout_seconds_ = getOrDeclareParameter<double>("stage_timeout_seconds", 4.0);
+    num_roll_samples_ = getOrDeclareParameter<int>("num_roll_samples", 16);
+    num_pitch_samples_ = getOrDeclareParameter<int>("num_pitch_samples", 3);
+    pitch_range_degrees_ = getOrDeclareParameter<double>("pitch_range_degrees", 15.0);
+    max_solutions_ = getOrDeclareParameter<int>("max_solutions", 64);
+    stage_timeout_seconds_ = getOrDeclareParameter<double>("stage_timeout_seconds", 10.0);
 
     // 这几项参数控制直线规划器的离散精度与接受阈值。
     cartesian_step_ = getOrDeclareParameter<double>("cartesian_step", 0.005);
@@ -216,9 +218,9 @@ private:
     return base_orientation;
   }
 
-  // 对每个路径点，我们都围绕参考切向生成若干个 roll 姿态候选。
-  // 这些候选稍后会被塞进一个 MTC Alternatives 容器：
-  // 只要其中任意一个能与前后阶段连成完整任务，MTC 就会把它留下。
+  // 对每个路径点，围绕参考切向做 roll × pitch 网格采样，生成更多姿态候选。
+  // roll 在全圆均匀分布；pitch 在 ±pitch_range_degrees_ 范围内线性分布。
+  // 这些候选会被塞进 MTC Alternatives 容器，只要任意一个可行，MTC 就保留。
   std::vector<geometry_msgs::msg::Quaternion> sampleOrientationCandidates(
     std::size_t point_index,
     const std::vector<geometry_msgs::msg::Point>& points) const
@@ -226,21 +228,36 @@ private:
     const auto [from, to] = referenceSegmentForPoint(point_index, points);
     const tf2::Quaternion base_orientation = buildBaseOrientation(from, to);
 
+    const int roll_count = std::max(1, num_roll_samples_);
+    const int pitch_count = std::max(1, num_pitch_samples_);
+    const double pitch_range_rad = pitch_range_degrees_ * kPi / 180.0;
+
     std::vector<geometry_msgs::msg::Quaternion> candidates;
-    const int sample_count = std::max(1, num_roll_samples_);
-    candidates.reserve(static_cast<std::size_t>(sample_count));
+    candidates.reserve(static_cast<std::size_t>(roll_count * pitch_count));
 
-    for (int sample_index = 0; sample_index < sample_count; ++sample_index) {
-      const double ratio = static_cast<double>(sample_index) / static_cast<double>(sample_count);
-      const double roll = -kPi + 2.0 * kPi * ratio;
+    for (int pitch_index = 0; pitch_index < pitch_count; ++pitch_index) {
+      double pitch = 0.0;
+      if (pitch_count > 1) {
+        const double pitch_ratio = static_cast<double>(pitch_index) / static_cast<double>(pitch_count - 1);
+        pitch = -pitch_range_rad + 2.0 * pitch_range_rad * pitch_ratio;
+      }
 
-      tf2::Quaternion local_roll;
-      local_roll.setRPY(roll, 0.0, 0.0);
-      local_roll.normalize();
+      tf2::Quaternion local_pitch;
+      local_pitch.setRPY(0.0, pitch, 0.0);
+      local_pitch.normalize();
 
-      tf2::Quaternion candidate = base_orientation * local_roll * tool_offset_;
-      candidate.normalize();
-      candidates.push_back(toQuaternionMsg(candidate));
+      for (int roll_index = 0; roll_index < roll_count; ++roll_index) {
+        const double ratio = static_cast<double>(roll_index) / static_cast<double>(roll_count);
+        const double roll = -kPi + 2.0 * kPi * ratio;
+
+        tf2::Quaternion local_roll;
+        local_roll.setRPY(roll, 0.0, 0.0);
+        local_roll.normalize();
+
+        tf2::Quaternion candidate = base_orientation * local_pitch * local_roll * tool_offset_;
+        candidate.normalize();
+        candidates.push_back(toQuaternionMsg(candidate));
+      }
     }
 
     return candidates;
@@ -418,6 +435,8 @@ private:
   std::string pose_reference_frame_;
 
   int num_roll_samples_;
+  int num_pitch_samples_;
+  double pitch_range_degrees_;
   int max_solutions_;
   double stage_timeout_seconds_;
   double cartesian_step_;
