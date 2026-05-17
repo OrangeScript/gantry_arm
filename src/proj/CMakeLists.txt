@@ -15,11 +15,12 @@ find_package(geometric_shapes REQUIRED)
 find_package(shape_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(Eigen3 REQUIRED)
-
-
+find_package(geometry_msgs REQUIRED)
+add_executable(test_planner src/test_planner.cpp)
 add_executable(cartesian_node src/cartesian_execution_node.cpp)
 add_executable(add_stl_node src/add_stl_node.cpp)
 add_executable(waypoint_pub_node src/waypoint_pub_node.cpp)
+add_executable(chomp_global_waypoint_node src/chomp_global_waypoint_node.cpp)
 # 链接库
 ament_target_dependencies(add_stl_node
   rclcpp
@@ -27,10 +28,25 @@ ament_target_dependencies(add_stl_node
   geometric_shapes
   shape_msgs
 )
+ament_target_dependencies(
+  test_planner
+  rclcpp
+  geometry_msgs
+  moveit_ros_planning_interface
+)
 ament_target_dependencies(waypoint_pub_node 
   rclcpp 
   geometry_msgs
   tf2           # <--- 加上这个
+)
+ament_target_dependencies(
+  chomp_global_waypoint_node
+  rclcpp
+  geometry_msgs
+  moveit_ros_planning_interface
+  moveit_msgs
+  sensor_msgs
+  tf2
 )
 ament_target_dependencies(
   cartesian_node
@@ -46,7 +62,15 @@ install(TARGETS
   DESTINATION lib/${PROJECT_NAME}
 )
 install(TARGETS
+  test_planner
+  DESTINATION lib/${PROJECT_NAME}
+)
+install(TARGETS
   waypoint_pub_node
+  DESTINATION lib/${PROJECT_NAME}
+)
+install(TARGETS
+  chomp_global_waypoint_node
   DESTINATION lib/${PROJECT_NAME}
 )
 install(TARGETS cartesian_node

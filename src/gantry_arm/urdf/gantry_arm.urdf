@@ -627,7 +627,7 @@
     name="virtualjointatend"
     type="fixed">
     <origin
-      xyz="-0.047914 -0.014293 0.2906"
+      xyz="-0.071869 -0.021438 0.333900"
       rpy="-0.4124 -0.33236 1.2199" />
     <parent
       link="torch" />

@@ -7,7 +7,7 @@ moveit_setup_assistant_config:
   package_settings:
     author_name: jie
     author_email: 2587618709@qq.com
-    generated_timestamp: 1778836168
+    generated_timestamp: 1778892975
   control_xacro:
     command:
       - position
