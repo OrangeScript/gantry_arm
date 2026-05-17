@@ -34,9 +34,9 @@ int main(int argc, char** argv)
 
     // 4. 读取 STL 文件并转换为 ROS Mesh 消息
     // 【关键】修改为你的 STL 文件的实际路径，推荐使用 package:// 相对路径
-    std::string stl_path = "package://proj/meshes/simple1.STL";
+    std::string stl_path = "package://proj/meshes/workpiece.STL";
     
-    Eigen::Vector3d scale(0.3, 0.3, 0.3); // 缩放比例，如果你的 STL 是毫米单位，这里可能需要改成 (0.001, 0.001, 0.001)
+    Eigen::Vector3d scale(1, 1, 1); // 缩放比例，如果你的 STL 是毫米单位，这里可能需要改成 (0.001, 0.001, 0.001)
     shapes::Mesh* m = shapes::createMeshFromResource(stl_path, scale);
     
     if (m == nullptr) {

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -107,6 +108,7 @@ public:
     current_state_wait_seconds_ = getOrDeclareParameter<double>("current_state_wait_seconds", 2.0);
     max_state_age_seconds_ = getOrDeclareParameter<double>("max_state_age_seconds", 0.2);
     joint_state_heartbeat_age_seconds_ = getOrDeclareParameter<double>("joint_state_heartbeat_age_seconds", 0.5);
+    max_segment_planning_seconds_ = getOrDeclareParameter<double>("max_segment_planning_seconds", 30.0);
     goal_position_tolerance_ = getOrDeclareParameter<double>("goal_position_tolerance", 0.001);
     goal_orientation_tolerance_ = getOrDeclareParameter<double>("goal_orientation_tolerance", 0.02);
     orientation_reference_axis_ = getOrDeclareParameter<std::vector<double>>(
@@ -242,7 +244,9 @@ private:
   // 从当前机器人状态读取 TCP 位姿，用于判断是否需要先做姿态/位姿过渡。
   geometry_msgs::msg::Pose poseFromState(const moveit::core::RobotState& state) const
   {
-    const Eigen::Isometry3d& transform = state.getGlobalLinkTransform(end_effector_link_);
+    moveit::core::RobotState state_copy(state);
+    state_copy.update();
+    const Eigen::Isometry3d& transform = state_copy.getGlobalLinkTransform(end_effector_link_);
 
     geometry_msgs::msg::Pose pose;
     pose.position.x = transform.translation().x();
@@ -425,13 +429,41 @@ private:
                                                   const geometry_msgs::msg::Point& end_point,
                                                   std::size_t segment_index)
   {
+    const auto segment_begin = std::chrono::steady_clock::now();
     const auto start_pose = poseFromState(start_state);
     const auto orientation_samples = sampleSegmentOrientations(start_point, end_point);
+
+    RCLCPP_INFO(get_logger(),
+                "开始求解第 %zu 段：起点=(%.3f, %.3f, %.3f)，终点=(%.3f, %.3f, %.3f)，候选姿态数=%zu。",
+                segment_index,
+                start_point.x,
+                start_point.y,
+                start_point.z,
+                end_point.x,
+                end_point.y,
+                end_point.z,
+                orientation_samples.size());
 
     std::optional<SegmentCandidate> best_candidate;
     double best_score = std::numeric_limits<double>::infinity();
 
-    for (const auto& orientation : orientation_samples) {
+    for (std::size_t sample_index = 0; sample_index < orientation_samples.size(); ++sample_index) {
+      const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - segment_begin).count();
+      if (elapsed > max_segment_planning_seconds_) {
+        RCLCPP_WARN(get_logger(),
+                    "第 %zu 段已达到规划时限 %.2fs，提前结束当前线段搜索。",
+                    segment_index,
+                    max_segment_planning_seconds_);
+        break;
+      }
+
+      const auto& orientation = orientation_samples[sample_index];
+      RCLCPP_INFO(get_logger(),
+                  "第 %zu 段开始评估姿态候选 %zu/%zu。",
+                  segment_index,
+                  sample_index + 1,
+                  orientation_samples.size());
+
       SegmentCandidate candidate;
       candidate.orientation = orientation;
 
@@ -440,10 +472,28 @@ private:
 
       // 如果当前 TCP 还没有处在该线段起点且姿态不对，先插入一段 CHOMP 过渡。
       if (!isSamePose(start_pose, target_start_pose)) {
+        const auto transition_begin = std::chrono::steady_clock::now();
         auto transition_plan = planChompPoseFromState(start_state, target_start_pose);
         if (!transition_plan) {
+          const double transition_elapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - transition_begin).count();
+          RCLCPP_WARN(get_logger(),
+                      "第 %zu 段姿态候选 %zu/%zu 的 CHOMP 过渡失败，耗时 %.2fs。",
+                      segment_index,
+                      sample_index + 1,
+                      orientation_samples.size(),
+                      transition_elapsed);
           continue;
         }
+
+        const double transition_elapsed =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - transition_begin).count();
+        RCLCPP_INFO(get_logger(),
+                    "第 %zu 段姿态候选 %zu/%zu 的 CHOMP 过渡成功，耗时 %.2fs。",
+                    segment_index,
+                    sample_index + 1,
+                    orientation_samples.size(),
+                    transition_elapsed);
 
         transition_end_state = buildEndStateFromTrajectory(start_state, transition_plan->trajectory);
         candidate.transition_plan = *transition_plan;
@@ -455,14 +505,33 @@ private:
       moveit_msgs::msg::RobotTrajectory linear_trajectory;
       moveit_msgs::msg::MoveItErrorCodes error_code;
       const auto line_waypoints = buildLinearWaypoints(start_point, end_point, orientation);
+      const auto cartesian_begin = std::chrono::steady_clock::now();
       const double fraction = move_group_->computeCartesianPath(
         line_waypoints, cartesian_step_, linear_trajectory, true, &error_code);
+      const double cartesian_elapsed =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - cartesian_begin).count();
 
       if (fraction < min_cartesian_fraction_ ||
           linear_trajectory.joint_trajectory.points.empty() ||
           error_code.val != moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
+        RCLCPP_WARN(get_logger(),
+                    "第 %zu 段姿态候选 %zu/%zu 的直线段失败：fraction=%.3f, error_code=%d, 耗时 %.2fs。",
+                    segment_index,
+                    sample_index + 1,
+                    orientation_samples.size(),
+                    fraction,
+                    error_code.val,
+                    cartesian_elapsed);
         continue;
       }
+
+      RCLCPP_INFO(get_logger(),
+                  "第 %zu 段姿态候选 %zu/%zu 的直线段成功：fraction=%.3f，耗时 %.2fs。",
+                  segment_index,
+                  sample_index + 1,
+                  orientation_samples.size(),
+                  fraction,
+                  cartesian_elapsed);
 
       // 代价同时考虑过渡成本、直线段成本和姿态连续性，优先选更顺的解。
       const double transition_cost = candidate.transition_plan
@@ -504,7 +573,9 @@ private:
 
     // 先尝试 MoveGroupInterface 默认路径；它要求状态时间戳必须比“当前 now”更晚。
     if (const auto state = move_group_->getCurrentState(current_state_wait_seconds_)) {
-      return *state;
+      moveit::core::RobotState state_copy(*state);
+      state_copy.update();
+      return state_copy;
     }
 
     // 如果上面的严格时间戳语义失败，则退回到共享的状态监视器：
@@ -529,7 +600,9 @@ private:
                     "并不一定表示 joint_states 发布异常。",
                     age,
                     heartbeat_age);
-        return *fallback_state;
+        moveit::core::RobotState state_copy(*fallback_state);
+        state_copy.update();
+        return state_copy;
       }
 
       RCLCPP_ERROR(get_logger(),
@@ -546,7 +619,9 @@ private:
                 "MoveGroupInterface 未拿到“比当前请求更晚”的状态，已退回使用最近一次完整状态。"
                 "state_age=%.6fs。若该警告频繁出现，请检查 /joint_states 的 header.stamp 是否持续递增。",
                 age);
-    return *fallback_state;
+    moveit::core::RobotState state_copy(*fallback_state);
+    state_copy.update();
+    return state_copy;
   }
 
   void jointStateCallback(const sensor_msgs::msg::JointState::SharedPtr message)
@@ -590,40 +665,29 @@ private:
 
   // 收到整条任务后，按物理线段逐段求解并执行。
   // 第 0 段天然包含“到达第一个点”的问题，因此会走 CHOMP；后续段则保持直线加工约束。
-  void waypointsCallback(const geometry_msgs::msg::PoseArray::SharedPtr message)
+  void processWaypointsTask(geometry_msgs::msg::PoseArray message)
   {
-    if (!move_group_) {
-      RCLCPP_ERROR(get_logger(), "MoveGroup 尚未初始化，忽略当前任务。");
-      return;
-    }
-
-    bool expected = false;
-    if (!task_running_.compare_exchange_strong(expected, true)) {
-      RCLCPP_WARN(get_logger(), "当前已有任务在执行，忽略新收到的点列。");
-      return;
-    }
-
     const auto reset_guard = std::shared_ptr<void>(nullptr, [this](void*) {
       move_group_->clearPoseTargets();
       move_group_->setStartStateToCurrentState();
       task_running_.store(false);
     });
 
-    const auto physical_points = collapsePhysicalPoints(*message);
+    const auto physical_points = collapsePhysicalPoints(message);
     if (physical_points.size() < 2) {
       RCLCPP_ERROR(get_logger(), "有效物理点不足 2 个，无法生成全局路径。请只发送空间点列，不要只发空姿态。" );
       return;
     }
 
-    const std::string target_frame = message->header.frame_id.empty()
+    const std::string target_frame = message.header.frame_id.empty()
                                        ? pose_reference_frame_
-                                       : message->header.frame_id;
+                                       : message.header.frame_id;
     move_group_->setPoseReferenceFrame(target_frame);
 
     RCLCPP_INFO(get_logger(),
                 "收到任务：输入姿态点=%zu，去重后物理点=%zu，参考坐标系=%s。"
                 "注意：输入 orientation 会被忽略，姿态由程序自动优化。首段用 CHOMP，后续各段保持直线并避碰。",
-                message->poses.size(),
+                message.poses.size(),
                 physical_points.size(),
                 target_frame.c_str());
 
@@ -656,6 +720,26 @@ private:
     RCLCPP_INFO(get_logger(), "整条多点路径执行完成。");
   }
 
+  void waypointsCallback(const geometry_msgs::msg::PoseArray::SharedPtr message)
+  {
+    if (!move_group_) {
+      RCLCPP_ERROR(get_logger(), "MoveGroup 尚未初始化，忽略当前任务。");
+      return;
+    }
+
+    bool expected = false;
+    if (!task_running_.compare_exchange_strong(expected, true)) {
+      RCLCPP_WARN(get_logger(), "当前已有任务在执行，忽略新收到的点列。");
+      return;
+    }
+
+    // 这里必须快速返回；否则同节点中的 current_state_monitor 和 /joint_states 回调
+    // 会因为默认互斥回调组被长时间占用，导致看起来像“状态停止更新”。
+    std::thread([this, message_copy = *message]() mutable {
+      processWaypointsTask(std::move(message_copy));
+    }).detach();
+  }
+
   rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr waypoint_sub_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;
   std::shared_ptr<moveit::planning_interface::MoveGroupInterface> move_group_;
@@ -681,6 +765,7 @@ private:
   double current_state_wait_seconds_;
   double max_state_age_seconds_;
   double joint_state_heartbeat_age_seconds_;
+  double max_segment_planning_seconds_;
   double goal_position_tolerance_;
   double goal_orientation_tolerance_;
   std::vector<double> orientation_reference_axis_;

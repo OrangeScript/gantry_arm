@@ -28,6 +28,12 @@ def generate_launch_description():
             {"use_sim_time": use_sim_time},
             {"planning_group": "whole"},
             {"end_effector_link": "eef"},
+            {"planning_pipeline_id": "chomp"},
+            {"pose_reference_frame": "world"},
+            {"planning_time": 4.0},
+            {"num_planning_attempts": 1},
+            {"num_roll_samples": 4},
+            {"max_segment_planning_seconds": 20.0},
         ],
 
     )

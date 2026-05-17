@@ -11,6 +11,7 @@ find_package(moveit_ros_planning_interface REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(moveit_visual_tools REQUIRED)
+find_package(moveit_task_constructor_core REQUIRED)
 find_package(geometric_shapes REQUIRED)
 find_package(shape_msgs REQUIRED)
 find_package(tf2 REQUIRED)
@@ -21,6 +22,7 @@ add_executable(cartesian_node src/cartesian_execution_node.cpp)
 add_executable(add_stl_node src/add_stl_node.cpp)
 add_executable(waypoint_pub_node src/waypoint_pub_node.cpp)
 add_executable(chomp_global_waypoint_node src/chomp_global_waypoint_node.cpp)
+add_executable(mtc_linear_waypoint_node src/mtc_linear_waypoint_node.cpp)
 # 链接库
 ament_target_dependencies(add_stl_node
   rclcpp
@@ -49,6 +51,14 @@ ament_target_dependencies(
   tf2
 )
 ament_target_dependencies(
+  mtc_linear_waypoint_node
+  rclcpp
+  geometry_msgs
+  moveit_msgs
+  moveit_task_constructor_core
+  tf2
+)
+ament_target_dependencies(
   cartesian_node
   "moveit_ros_planning_interface"
   "rclcpp"
@@ -71,6 +81,10 @@ install(TARGETS
 )
 install(TARGETS
   chomp_global_waypoint_node
+  DESTINATION lib/${PROJECT_NAME}
+)
+install(TARGETS
+  mtc_linear_waypoint_node
   DESTINATION lib/${PROJECT_NAME}
 )
 install(TARGETS cartesian_node
