@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -17,8 +18,11 @@
 #include <moveit/task_constructor/container.h>
 #include <moveit/task_constructor/solvers/cartesian_path.h>
 #include <moveit/task_constructor/solvers/pipeline_planner.h>
+#include <moveit/task_constructor/stages/compute_ik.h>
+#include <moveit/task_constructor/stages/connect.h>
 #include <moveit/task_constructor/stages/current_state.h>
-#include <moveit/task_constructor/stages/move_to.h>
+#include <moveit/task_constructor/stages/generate_pose.h>
+#include <moveit/task_constructor/stages/move_relative.h>
 #include <moveit/task_constructor/task.h>
 #include <rclcpp/rclcpp.hpp>
 #include <tf2/LinearMath/Matrix3x3.hpp>
@@ -32,6 +36,7 @@ namespace
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kTinyValue = 1e-6;
 constexpr double kDuplicatePointDistance = 1e-4;
+constexpr double kEquivalentQuaternionDot = 1.0 - 1e-6;
 
 // 这个帮助函数用于把 tf2 的四元数转成 ROS 消息四元数。
 // 之所以单独抽出来，是为了让后面的姿态采样逻辑只关心“怎么采样”，
@@ -73,6 +78,26 @@ tf2::Vector3 normalizedOrFallback(const std::vector<double>& values, const tf2::
 
   return vector.normalized();
 }
+
+double quaternionAbsDot(const geometry_msgs::msg::Quaternion& lhs, const geometry_msgs::msg::Quaternion& rhs)
+{
+  return std::abs(lhs.x * rhs.x + lhs.y * rhs.y + lhs.z * rhs.z + lhs.w * rhs.w);
+}
+
+void appendUniqueQuaternionCandidate(
+  const geometry_msgs::msg::Quaternion& candidate,
+  std::vector<geometry_msgs::msg::Quaternion>& candidates)
+{
+  const auto duplicate = std::find_if(
+    candidates.begin(), candidates.end(),
+    [&candidate](const geometry_msgs::msg::Quaternion& existing) {
+      return quaternionAbsDot(existing, candidate) >= kEquivalentQuaternionDot;
+    });
+
+  if (duplicate == candidates.end()) {
+    candidates.push_back(candidate);
+  }
+}
 }  // namespace
 
 class MtcLinearWaypointNode : public rclcpp::Node
@@ -99,6 +124,10 @@ public:
     pitch_range_degrees_ = getOrDeclareParameter<double>("pitch_range_degrees", 15.0);
     max_solutions_ = getOrDeclareParameter<int>("max_solutions", 64);
     stage_timeout_seconds_ = getOrDeclareParameter<double>("stage_timeout_seconds", 10.0);
+    task_timeout_seconds_ = getOrDeclareParameter<double>("task_timeout_seconds", 300.0);
+    max_ik_solutions_per_pose_ = getOrDeclareParameter<int>("max_ik_solutions_per_pose", 4);
+    ik_min_solution_distance_ = getOrDeclareParameter<double>("ik_min_solution_distance", 0.2);
+    connect_max_distance_ = getOrDeclareParameter<double>("connect_max_distance", 0.01);
 
     // 这几项参数控制直线规划器的离散精度与接受阈值。
     cartesian_step_ = getOrDeclareParameter<double>("cartesian_step", 0.005);
@@ -168,22 +197,26 @@ private:
     return points;
   }
 
-  // 根据点索引选取一个“代表这一点姿态期望方向”的参考线段。
-  // 这里用的是一个简单但实用的规则：
-  // 1. 不是最后一个点时，用“当前点 -> 下一个点”的方向；
-  // 2. 最后一个点没有下一个点，就退回到“前一个点 -> 当前点”的方向。
-  // 这样做的好处是：
-  // 1. 中间点的姿态更偏向后续加工方向；
-  // 2. 代码足够简洁，后续也便于换成本地切线/平滑切线策略。
-  std::pair<geometry_msgs::msg::Point, geometry_msgs::msg::Point> referenceSegmentForPoint(
+  // 按“段”而不是单纯按“点”组织姿态候选。
+  // 对于中间点，同时取前一段和后一段作为参考：
+  // 1. 让该点的候选姿态既有利于从前一段收敛过来；
+  // 2. 也有利于向后一段继续做 Cartesian Connect。
+  std::vector<std::pair<geometry_msgs::msg::Point, geometry_msgs::msg::Point>> referenceSegmentsForPoint(
     std::size_t index,
     const std::vector<geometry_msgs::msg::Point>& points) const
   {
-    if (index + 1 < points.size()) {
-      return { points[index], points[index + 1] };
+    std::vector<std::pair<geometry_msgs::msg::Point, geometry_msgs::msg::Point>> segments;
+    segments.reserve(2);
+
+    if (index > 0) {
+      segments.emplace_back(points[index - 1], points[index]);
     }
 
-    return { points[index - 1], points[index] };
+    if (index + 1 < points.size()) {
+      segments.emplace_back(points[index], points[index + 1]);
+    }
+
+    return segments;
   }
 
   // 先根据一条参考线段构造“工具大方向朝向线段切向”的基础姿态。
@@ -219,22 +252,13 @@ private:
     return base_orientation;
   }
 
-  // 对每个路径点，围绕参考切向做 roll × pitch 网格采样，生成更多姿态候选。
-  // roll 在全圆均匀分布；pitch 在 ±pitch_range_degrees_ 范围内线性分布。
-  // 这些候选会被塞进 MTC Alternatives 容器，只要任意一个可行，MTC 就保留。
-  std::vector<geometry_msgs::msg::Quaternion> sampleOrientationCandidates(
-    std::size_t point_index,
-    const std::vector<geometry_msgs::msg::Point>& points) const
+  void appendOrientationSamples(
+    const tf2::Quaternion& base_orientation,
+    std::vector<geometry_msgs::msg::Quaternion>& candidates) const
   {
-    const auto [from, to] = referenceSegmentForPoint(point_index, points);
-    const tf2::Quaternion base_orientation = buildBaseOrientation(from, to);
-
     const int roll_count = std::max(1, num_roll_samples_);
     const int pitch_count = std::max(1, num_pitch_samples_);
     const double pitch_range_rad = pitch_range_degrees_ * kPi / 180.0;
-
-    std::vector<geometry_msgs::msg::Quaternion> candidates;
-    candidates.reserve(static_cast<std::size_t>(roll_count * pitch_count));
 
     for (int pitch_index = 0; pitch_index < pitch_count; ++pitch_index) {
       double pitch = 0.0;
@@ -257,8 +281,28 @@ private:
 
         tf2::Quaternion candidate = base_orientation * local_pitch * local_roll * tool_offset_;
         candidate.normalize();
-        candidates.push_back(toQuaternionMsg(candidate));
+        appendUniqueQuaternionCandidate(toQuaternionMsg(candidate), candidates);
       }
+    }
+  }
+
+  // 对每个路径点，围绕与该点相邻的前后线段分别做姿态采样。
+  // 中间点因此会同时获得“更适合进入该点”和“更适合离开该点”的候选，
+  // 给 Connect 更多全局拼接的机会。
+  std::vector<geometry_msgs::msg::Quaternion> sampleOrientationCandidates(
+    std::size_t point_index,
+    const std::vector<geometry_msgs::msg::Point>& points) const
+  {
+    const auto reference_segments = referenceSegmentsForPoint(point_index, points);
+
+    std::vector<geometry_msgs::msg::Quaternion> candidates;
+    candidates.reserve(static_cast<std::size_t>(
+      std::max<std::size_t>(1, reference_segments.size()) *
+      static_cast<std::size_t>(std::max(1, num_roll_samples_)) *
+      static_cast<std::size_t>(std::max(1, num_pitch_samples_))));
+
+    for (const auto& [from, to] : reference_segments) {
+      appendOrientationSamples(buildBaseOrientation(from, to), candidates);
     }
 
     return candidates;
@@ -277,8 +321,8 @@ private:
     planner->setIKFrame(end_effector_link_);
     return planner;
   }
-  // 第一个点不需要走直线，用 PipelinePlanner（默认 OMPL）做自由空间规划。
-  // 这样只要 IK 可解、无碰撞，就能规划到达，大幅提高第一点的成功率。
+  // 第一个点不需要走直线，用 PipelinePlanner（默认 OMPL）做自由空间连接。
+  // 这样从当前状态到首点时有更大的关节空间回旋余地。
   std::shared_ptr<mtc::solvers::PipelinePlanner> createFreePlanner() const
   {
     auto planner = std::make_shared<mtc::solvers::PipelinePlanner>(
@@ -287,25 +331,20 @@ private:
     planner->setMaxAccelerationScalingFactor(max_acceleration_scale_);
     return planner;
   }
-  // 把一个“目标点 + 若干姿态候选”打包成一个 Alternatives 容器。
-  // use_free_planner=true 时使用 PipelinePlanner（自由空间），否则使用 CartesianPath（直线）。
-  // 第一个点设置 use_free_planner=true，其余点保持直线约束。
-  // 由于它们都在同一个 Alternatives 里，所以 MTC 会自动保留可行候选、丢掉不可行候选。
-  std::unique_ptr<mtc::Alternatives> createPointAlternativesStage(
+
+  // 每个点先展开成“若干目标位姿 × 每个位姿的多个 IK 状态”。
+  // 这些状态还不代表已经连通，只是为后面的 Connect 提供更丰富的候选落点。
+  std::unique_ptr<mtc::Alternatives> createPointStateAlternativesStage(
     std::size_t point_index,
     const std::vector<geometry_msgs::msg::Point>& points,
     const std::string& frame_id,
-    const std::shared_ptr<mtc::solvers::CartesianPath>& cartesian_planner,
-    const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner,
-    bool use_free_planner) const
+    mtc::Stage* monitored_stage) const
   {
     auto alternatives = std::make_unique<mtc::Alternatives>(
-      "point_" + std::to_string(point_index) + "_alternatives");
+      "point_" + std::to_string(point_index) + "_state_candidates");
 
     const auto orientation_candidates = sampleOrientationCandidates(point_index, points);
     const auto& point = points[point_index];
-
-    const std::string stage_prefix = use_free_planner ? "free_to_point_" : "linear_to_point_";
 
     for (std::size_t candidate_index = 0; candidate_index < orientation_candidates.size(); ++candidate_index) {
       geometry_msgs::msg::PoseStamped target_pose;
@@ -313,55 +352,113 @@ private:
       target_pose.pose.position = point;
       target_pose.pose.orientation = orientation_candidates[candidate_index];
 
-      std::shared_ptr<mtc::solvers::PlannerInterface> chosen_planner =
-        use_free_planner
-          ? std::static_pointer_cast<mtc::solvers::PlannerInterface>(free_planner)
-          : std::static_pointer_cast<mtc::solvers::PlannerInterface>(cartesian_planner);
+      auto generate_pose = std::make_unique<mtc::stages::GeneratePose>(
+        "generate_point_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index));
+      generate_pose->setMonitoredStage(monitored_stage);
+      generate_pose->setPose(target_pose);
+      generate_pose->properties().set("marker_ns", "mtc_waypoint_targets");
 
-      auto move_stage = std::make_unique<mtc::stages::MoveTo>(
-        stage_prefix + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
-        chosen_planner);
+      auto compute_ik = std::make_unique<mtc::stages::ComputeIK>(
+        "ik_point_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index));
+      compute_ik->setGroup(planning_group_);
+      compute_ik->setIKFrame(end_effector_link_);
+      compute_ik->setTimeout(stage_timeout_seconds_);
+      compute_ik->setMaxIKSolutions(static_cast<uint32_t>(std::max(1, max_ik_solutions_per_pose_)));
+      compute_ik->setMinSolutionDistance(ik_min_solution_distance_);
+      compute_ik->properties().configureInitFrom(mtc::Stage::INTERFACE, { "target_pose" });
+      compute_ik->properties().set("marker_ns", "mtc_waypoint_path");
+      compute_ik->insert(std::move(generate_pose));
 
-      move_stage->setGroup(planning_group_);
-      move_stage->setIKFrame(end_effector_link_);
-      move_stage->setGoal(target_pose);
-      move_stage->setTimeout(stage_timeout_seconds_);
-      move_stage->properties().set("marker_ns", "mtc_waypoint_path");
-
-      alternatives->add(std::move(move_stage));
+      alternatives->add(std::move(compute_ik));
     }
 
     return alternatives;
   }
 
-  // 这个方法负责真正组装整棵 MTC 任务树。
-  // 任务结构非常直接：
-  // 1. CurrentState 作为起点；
-  // 2. 每个路径点对应一个 Alternatives 容器；
-  // 3. 每个 Alternatives 容器里放多个“直线到该点”的姿态候选阶段。
-  // 这样一来，只有当每个点都至少有一个姿态候选可与前后阶段连成完整路径时，
-  // 整个任务才会成功产生解。
+  template <typename PlannerT>
+  std::unique_ptr<mtc::stages::Connect> createConnectStage(
+    const std::string& stage_name,
+    const std::shared_ptr<PlannerT>& planner) const
+  {
+    mtc::stages::Connect::GroupPlannerVector planners = {
+      { planning_group_, std::static_pointer_cast<mtc::solvers::PlannerInterface>(planner) }
+    };
+
+    auto connect = std::make_unique<mtc::stages::Connect>(stage_name, planners);
+    connect->setTimeout(stage_timeout_seconds_);
+    connect->setMaxDistance(connect_max_distance_);
+    connect->properties().set("merge_mode", mtc::stages::Connect::WAYPOINTS);
+    connect->properties().set("marker_ns", "mtc_waypoint_path");
+    return connect;
+  }
+
+  // 创建一个沿空间向量（from→to）做笛卡尔直线位移的 MoveRelative 阶段。
+  // 与 Connect(CartesianPath) 的本质区别：
+  //   MoveRelative 从上一阶段的真实关节状态出发，在关节连续性上天然兼容；
+  //   Connect 需要在两个独立 IK 结果之间拼接，当两组解属于不同 IK 分支时笛卡尔
+  //   路径无法连通，导致全部失败。
+  std::unique_ptr<mtc::stages::MoveRelative> createCartesianSegmentStage(
+    std::size_t point_index,
+    const geometry_msgs::msg::Point& from,
+    const geometry_msgs::msg::Point& to,
+    const std::string& frame_id) const
+  {
+    auto move = std::make_unique<mtc::stages::MoveRelative>(
+      "cartesian_segment_" + std::to_string(point_index - 1) + "_to_" + std::to_string(point_index),
+      createCartesianPlanner());
+    move->setGroup(planning_group_);
+    move->setIKFrame(end_effector_link_);
+    move->setTimeout(stage_timeout_seconds_);
+    move->properties().set("marker_ns", "mtc_waypoint_path");
+
+    geometry_msgs::msg::Vector3Stamped direction;
+    direction.header.frame_id = frame_id;
+    direction.vector.x = to.x - from.x;
+    direction.vector.y = to.y - from.y;
+    direction.vector.z = to.z - from.z;
+    move->setDirection(direction);
+
+    const double dist = std::sqrt(
+      direction.vector.x * direction.vector.x +
+      direction.vector.y * direction.vector.y +
+      direction.vector.z * direction.vector.z);
+    // 要求实际到达距离不低于目标距离的 min_fraction 倍，与 CartesianPath 设置一致。
+    move->setMinDistance(dist * cartesian_min_fraction_);
+    move->setMaxDistance(dist * 1.05);
+
+    return move;
+  }
+
+  // 这个方法负责组装新的任务树：
+  // 1. CurrentState 提供当前状态；
+  // 2. 第一个点用 Connect(free_planner) + ComputeIK 做自由空间到达；
+  // 3. 后续各段改用 MoveRelative(CartesianPath)，从上一真实关节状态沿位移向量
+  //    直线运动，保持 IK 分支连续性，笛卡尔路径不会断。
   Task createTask(const std::vector<geometry_msgs::msg::Point>& points, const std::string& frame_id) const
   {
     Task task;
     task.setName("linear waypoint mtc task");
     task.loadRobotModel(std::shared_ptr<rclcpp::Node>(const_cast<MtcLinearWaypointNode*>(this), [](rclcpp::Node*) {}));
 
-    // 这些属性不是所有 stage 都必须读，但统一挂在 task 根上可以让后续扩展更方便。
     task.setProperty("group", planning_group_);
     task.setProperty("ik_frame", end_effector_link_);
     task.enableIntrospection(true);
+    task.setTimeout(task_timeout_seconds_ > 0.0 ? task_timeout_seconds_ : std::numeric_limits<double>::max());
 
     auto current_state = std::make_unique<mtc::stages::CurrentState>("current_state");
+    auto* current_state_ptr = current_state.get();
     task.add(std::move(current_state));
 
-    const auto cartesian_planner = createCartesianPlanner();
-    // 第一个点用自由规划器，不要求直线运动，只要能到达即可。
     const auto free_planner = createFreePlanner();
 
-    for (std::size_t point_index = 0; point_index < points.size(); ++point_index) {
-      const bool use_free = (point_index == 0);
-      task.add(createPointAlternativesStage(point_index, points, frame_id, cartesian_planner, free_planner, use_free));
+    // ── 第一个点：自由空间 Connect + IK ──────────────────────────────
+    task.add(createConnectStage("connect_start_to_point_0", free_planner));
+    task.add(createPointStateAlternativesStage(0, points, frame_id, current_state_ptr));
+
+    // ── 后续各点：直接用 MoveRelative 沿向量直线移动 ────────────────
+    // 每段起点是上一段结束后的真实关节状态，IK 分支天然连续，笛卡尔路径不会断。
+    for (std::size_t i = 1; i < points.size(); ++i) {
+      task.add(createCartesianSegmentStage(i, points[i - 1], points[i], frame_id));
     }
 
     return task;
@@ -386,7 +483,8 @@ private:
     const std::string frame_id = message.header.frame_id.empty() ? pose_reference_frame_ : message.header.frame_id;
 
     RCLCPP_INFO(get_logger(),
-                "开始构建 MTC 任务：输入点=%zu，去重点后=%zu，参考坐标系=%s。输入 orientation 将被忽略。",
+                "开始构建 MTC 任务：输入点=%zu，去重点后=%zu，参考坐标系=%s。"
+                "搜索策略=Connect 段级连接，输入 orientation 将被忽略。",
                 message.poses.size(),
                 physical_points.size(),
                 frame_id.c_str());
@@ -400,7 +498,10 @@ private:
       return;
     }
 
-    const auto result = task_.plan(static_cast<std::size_t>(std::max(1, max_solutions_)));
+    const std::size_t requested_solutions =
+      max_solutions_ > 0 ? static_cast<std::size_t>(max_solutions_) : 0;
+
+    const auto result = task_.plan(requested_solutions);
     if (result != moveit::core::MoveItErrorCode::SUCCESS || task_.solutions().empty()) {
       std::ostringstream failure_stream;
       task_.explainFailure(failure_stream);
@@ -414,8 +515,10 @@ private:
 
     RCLCPP_INFO(get_logger(),
                 "MTC 任务规划成功：找到 %zu 个解，已发布最优解到 introspection。"
-                "当前默认不自动执行，便于你在 RViz 里检查任务步骤。",
-                task_.solutions().size());
+                "max_solutions=%d，task_timeout=%.1f 秒。当前默认不自动执行。",
+                task_.solutions().size(),
+                max_solutions_,
+                task_timeout_seconds_);
 
     if (!auto_execute_) {
       return;
@@ -461,10 +564,14 @@ private:
   double pitch_range_degrees_;
   int max_solutions_;
   double stage_timeout_seconds_;
+  double task_timeout_seconds_;
   double cartesian_step_;
   double cartesian_min_fraction_;
   double max_velocity_scale_;
   double max_acceleration_scale_;
+  int max_ik_solutions_per_pose_;
+  double ik_min_solution_distance_;
+  double connect_max_distance_;
   std::vector<double> orientation_reference_axis_;
   std::vector<double> tool_rpy_offset_;
   bool auto_execute_;
