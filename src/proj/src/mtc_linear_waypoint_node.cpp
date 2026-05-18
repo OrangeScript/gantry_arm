@@ -16,6 +16,7 @@
 #include <geometry_msgs/msg/quaternion.hpp>
 #include <moveit/task_constructor/container.h>
 #include <moveit/task_constructor/solvers/cartesian_path.h>
+#include <moveit/task_constructor/solvers/pipeline_planner.h>
 #include <moveit/task_constructor/stages/current_state.h>
 #include <moveit/task_constructor/stages/move_to.h>
 #include <moveit/task_constructor/task.h>
@@ -276,16 +277,27 @@ private:
     planner->setIKFrame(end_effector_link_);
     return planner;
   }
-
+  // 第一个点不需要走直线，用 PipelinePlanner（默认 OMPL）做自由空间规划。
+  // 这样只要 IK 可解、无碰撞，就能规划到达，大幅提高第一点的成功率。
+  std::shared_ptr<mtc::solvers::PipelinePlanner> createFreePlanner() const
+  {
+    auto planner = std::make_shared<mtc::solvers::PipelinePlanner>(
+      std::shared_ptr<rclcpp::Node>(const_cast<MtcLinearWaypointNode*>(this), [](rclcpp::Node*) {}));
+    planner->setMaxVelocityScalingFactor(max_velocity_scale_);
+    planner->setMaxAccelerationScalingFactor(max_acceleration_scale_);
+    return planner;
+  }
   // 把一个“目标点 + 若干姿态候选”打包成一个 Alternatives 容器。
-  // 这里每个子阶段都用 MoveTo + CartesianPath，含义是：
-  // “用直线笛卡尔路径把末端移动到这个点，并尝试某一个候选姿态”。
+  // use_free_planner=true 时使用 PipelinePlanner（自由空间），否则使用 CartesianPath（直线）。
+  // 第一个点设置 use_free_planner=true，其余点保持直线约束。
   // 由于它们都在同一个 Alternatives 里，所以 MTC 会自动保留可行候选、丢掉不可行候选。
   std::unique_ptr<mtc::Alternatives> createPointAlternativesStage(
     std::size_t point_index,
     const std::vector<geometry_msgs::msg::Point>& points,
     const std::string& frame_id,
-    const std::shared_ptr<mtc::solvers::CartesianPath>& cartesian_planner) const
+    const std::shared_ptr<mtc::solvers::CartesianPath>& cartesian_planner,
+    const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner,
+    bool use_free_planner) const
   {
     auto alternatives = std::make_unique<mtc::Alternatives>(
       "point_" + std::to_string(point_index) + "_alternatives");
@@ -293,15 +305,22 @@ private:
     const auto orientation_candidates = sampleOrientationCandidates(point_index, points);
     const auto& point = points[point_index];
 
+    const std::string stage_prefix = use_free_planner ? "free_to_point_" : "linear_to_point_";
+
     for (std::size_t candidate_index = 0; candidate_index < orientation_candidates.size(); ++candidate_index) {
       geometry_msgs::msg::PoseStamped target_pose;
       target_pose.header.frame_id = frame_id;
       target_pose.pose.position = point;
       target_pose.pose.orientation = orientation_candidates[candidate_index];
 
+      std::shared_ptr<mtc::solvers::PlannerInterface> chosen_planner =
+        use_free_planner
+          ? std::static_pointer_cast<mtc::solvers::PlannerInterface>(free_planner)
+          : std::static_pointer_cast<mtc::solvers::PlannerInterface>(cartesian_planner);
+
       auto move_stage = std::make_unique<mtc::stages::MoveTo>(
-        "linear_to_point_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
-        cartesian_planner);
+        stage_prefix + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
+        chosen_planner);
 
       move_stage->setGroup(planning_group_);
       move_stage->setIKFrame(end_effector_link_);
@@ -337,9 +356,12 @@ private:
     task.add(std::move(current_state));
 
     const auto cartesian_planner = createCartesianPlanner();
+    // 第一个点用自由规划器，不要求直线运动，只要能到达即可。
+    const auto free_planner = createFreePlanner();
 
     for (std::size_t point_index = 0; point_index < points.size(); ++point_index) {
-      task.add(createPointAlternativesStage(point_index, points, frame_id, cartesian_planner));
+      const bool use_free = (point_index == 0);
+      task.add(createPointAlternativesStage(point_index, points, frame_id, cartesian_planner, free_planner, use_free));
     }
 
     return task;
