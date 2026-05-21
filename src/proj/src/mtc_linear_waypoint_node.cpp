@@ -99,6 +99,8 @@ public:
     pitch_range_degrees_ = getOrDeclareParameter<double>("pitch_range_degrees", 15.0);
     max_solutions_ = getOrDeclareParameter<int>("max_solutions", 64);
     stage_timeout_seconds_ = getOrDeclareParameter<double>("stage_timeout_seconds", 10.0);
+    relocation_interval_ = getOrDeclareParameter<int>("relocation_interval", 0);
+    relocation_named_target_ = getOrDeclareParameter<std::string>("relocation_named_target", "ready");
 
     // 这几项参数控制直线规划器的离散精度与接受阈值。
     cartesian_step_ = getOrDeclareParameter<double>("cartesian_step", 0.005);
@@ -136,10 +138,12 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "MTC 节点已启动：监听 %s，规划组=%s，末端链路=%s。",
+      "MTC 节点已启动：监听 %s，规划组=%s，末端链路=%s，重定位间隔=%d，重定位目标=%s。",
       target_topic_.c_str(),
       planning_group_.c_str(),
-      end_effector_link_.c_str());
+      end_effector_link_.c_str(),
+      relocation_interval_,
+      relocation_named_target_.c_str());
   }
 
 private:
@@ -287,6 +291,28 @@ private:
     planner->setMaxAccelerationScalingFactor(max_acceleration_scale_);
     return planner;
   }
+
+  // 当长路径逐步把机器人推向坏构型时，插入一个命名姿态重定位阶段，
+  // 给 OMPL 一次重新整理冗余自由度的机会，再继续回到后续工艺点。
+  std::unique_ptr<mtc::stages::MoveTo> createRelocationStage(
+    std::size_t point_index,
+    const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner) const
+  {
+    auto move_stage = std::make_unique<mtc::stages::MoveTo>(
+      "relocate_before_point_" + std::to_string(point_index), free_planner);
+
+    move_stage->setGroup(planning_group_);
+    move_stage->setGoal(relocation_named_target_);
+    move_stage->setTimeout(stage_timeout_seconds_);
+    move_stage->properties().set("marker_ns", "mtc_waypoint_relocation");
+    return move_stage;
+  }
+
+  bool shouldInsertRelocationBeforePoint(std::size_t point_index) const
+  {
+    return relocation_interval_ > 0 && point_index > 0 && point_index % static_cast<std::size_t>(relocation_interval_) == 0;
+  }
+
   // 把一个“目标点 + 若干姿态候选”打包成一个 Alternatives 容器。
   // use_free_planner=true 时使用 PipelinePlanner（自由空间），否则使用 CartesianPath（直线）。
   // 第一个点设置 use_free_planner=true，其余点保持直线约束。
@@ -360,7 +386,12 @@ private:
     const auto free_planner = createFreePlanner();
 
     for (std::size_t point_index = 0; point_index < points.size(); ++point_index) {
-      const bool use_free = (point_index == 0);
+      const bool insert_relocation = shouldInsertRelocationBeforePoint(point_index);
+      if (insert_relocation) {
+        task.add(createRelocationStage(point_index, free_planner));
+      }
+
+      const bool use_free = (point_index == 0) || insert_relocation;
       task.add(createPointAlternativesStage(point_index, points, frame_id, cartesian_planner, free_planner, use_free));
     }
 
@@ -461,6 +492,8 @@ private:
   double pitch_range_degrees_;
   int max_solutions_;
   double stage_timeout_seconds_;
+  int relocation_interval_;
+  std::string relocation_named_target_;
   double cartesian_step_;
   double cartesian_min_fraction_;
   double max_velocity_scale_;
