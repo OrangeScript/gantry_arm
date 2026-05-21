@@ -73,6 +73,60 @@ tf2::Vector3 normalizedOrFallback(const std::vector<double>& values, const tf2::
 
   return vector.normalized();
 }
+
+// 让采样顺序优先从“接近 0 偏转”的候选开始。
+// 这样在只需要第一条完整解时，MTC 更容易先命中较自然、较平滑的姿态分支，
+// 而不是把大量时间花在极端 roll / pitch 组合上。
+std::vector<double> buildCenteredPitchSamples(int pitch_count, double pitch_range_rad)
+{
+  std::vector<double> values;
+  values.reserve(static_cast<std::size_t>(std::max(1, pitch_count)));
+
+  if (pitch_count <= 1) {
+    values.push_back(0.0);
+    return values;
+  }
+
+  for (int pitch_index = 0; pitch_index < pitch_count; ++pitch_index) {
+    const double pitch_ratio = static_cast<double>(pitch_index) / static_cast<double>(pitch_count - 1);
+    values.push_back(-pitch_range_rad + 2.0 * pitch_range_rad * pitch_ratio);
+  }
+
+  std::stable_sort(values.begin(), values.end(), [](double lhs, double rhs) {
+    const double lhs_abs = std::abs(lhs);
+    const double rhs_abs = std::abs(rhs);
+    if (std::abs(lhs_abs - rhs_abs) < kTinyValue) {
+      return lhs > rhs;
+    }
+    return lhs_abs < rhs_abs;
+  });
+
+  return values;
+}
+
+std::vector<double> buildCenteredRollSamples(int roll_count)
+{
+  std::vector<double> values;
+  values.reserve(static_cast<std::size_t>(std::max(1, roll_count)));
+
+  if (roll_count <= 1) {
+    values.push_back(0.0);
+    return values;
+  }
+
+  values.push_back(0.0);
+  for (int step_index = 1; static_cast<int>(values.size()) < roll_count; ++step_index) {
+    const double step = 2.0 * kPi * static_cast<double>(step_index) / static_cast<double>(roll_count);
+    values.push_back(step);
+
+    const bool is_half_turn = (roll_count % 2 == 0) && (step_index == roll_count / 2);
+    if (!is_half_turn && static_cast<int>(values.size()) < roll_count) {
+      values.push_back(-step);
+    }
+  }
+
+  return values;
+}
 }  // namespace
 
 class MtcLinearWaypointNode : public rclcpp::Node
@@ -236,25 +290,18 @@ private:
     const int roll_count = std::max(1, num_roll_samples_);
     const int pitch_count = std::max(1, num_pitch_samples_);
     const double pitch_range_rad = pitch_range_degrees_ * kPi / 180.0;
+    const auto pitch_samples = buildCenteredPitchSamples(pitch_count, pitch_range_rad);
+    const auto roll_samples = buildCenteredRollSamples(roll_count);
 
     std::vector<geometry_msgs::msg::Quaternion> candidates;
     candidates.reserve(static_cast<std::size_t>(roll_count * pitch_count));
 
-    for (int pitch_index = 0; pitch_index < pitch_count; ++pitch_index) {
-      double pitch = 0.0;
-      if (pitch_count > 1) {
-        const double pitch_ratio = static_cast<double>(pitch_index) / static_cast<double>(pitch_count - 1);
-        pitch = -pitch_range_rad + 2.0 * pitch_range_rad * pitch_ratio;
-      }
-
+    for (double pitch : pitch_samples) {
       tf2::Quaternion local_pitch;
       local_pitch.setRPY(0.0, pitch, 0.0);
       local_pitch.normalize();
 
-      for (int roll_index = 0; roll_index < roll_count; ++roll_index) {
-        const double ratio = static_cast<double>(roll_index) / static_cast<double>(roll_count);
-        const double roll = -kPi + 2.0 * kPi * ratio;
-
+      for (double roll : roll_samples) {
         tf2::Quaternion local_roll;
         local_roll.setRPY(roll, 0.0, 0.0);
         local_roll.normalize();
@@ -444,9 +491,10 @@ private:
     task_.introspection().publishSolution(*task_.solutions().front());
 
     RCLCPP_INFO(get_logger(),
-                "MTC 任务规划成功：找到 %zu 个解，已发布最优解到 introspection。"
+                "MTC 任务规划成功：找到 %zu 个解（请求上限=%d），已发布最优解到 introspection。"
                 "当前默认不自动执行，便于你在 RViz 里检查任务步骤。",
-                task_.solutions().size());
+                task_.solutions().size(),
+                max_solutions_);
 
     if (!auto_execute_) {
       return;
