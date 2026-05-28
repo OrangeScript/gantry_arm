@@ -181,7 +181,7 @@ public:
       tool_offset_.normalize();
     } else {
       tool_offset_.setRPY(0.0, 0.0, 0.0);
-    }
+        optimized_topic_ = getOrDeclareParameter<std::string>("optimized_topic", "/task_waypoints_optimized");
 
     // 这里订阅用户输入的轨迹点序列。
     // 注意：消息类型虽然还是 PoseArray，但本节点会显式忽略输入里的 orientation。
@@ -211,15 +211,15 @@ private:
   }
 
   // 上游如果传来了重复位置点，MTC 会白白多出无意义阶段。
-  // 因此这里先做一次位置去重，把“同一个物理点的占位姿态消息”折叠掉。
-  std::vector<geometry_msgs::msg::Point> collapsePhysicalPoints(const geometry_msgs::msg::PoseArray& message) const
+        waypoint_sub_ = create_subscription<proj_interfaces::msg::OptimizedWaypointTask>(
+          optimized_topic_,
   {
     std::vector<geometry_msgs::msg::Point> points;
     points.reserve(message.poses.size());
 
     for (const auto& pose : message.poses) {
       if (points.empty() || pointDistance(points.back(), pose.position) > kDuplicatePointDistance) {
-        points.push_back(pose.position);
+         optimized_topic_.c_str(),
       }
     }
 
@@ -245,7 +245,7 @@ private:
   }
 
   // 先根据一条参考线段构造“工具大方向朝向线段切向”的基础姿态。
-  // 这个基础姿态还不是最终姿态，后面会围绕切向继续做 roll 采样。
+     std::string optimized_topic_;
   tf2::Quaternion buildBaseOrientation(const geometry_msgs::msg::Point& from,
                                        const geometry_msgs::msg::Point& to) const
   {
