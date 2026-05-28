@@ -153,8 +153,9 @@ public:
     pitch_range_degrees_ = getOrDeclareParameter<double>("pitch_range_degrees", 15.0);
     max_solutions_ = getOrDeclareParameter<int>("max_solutions", 64);
     stage_timeout_seconds_ = getOrDeclareParameter<double>("stage_timeout_seconds", 10.0);
-    relocation_interval_ = getOrDeclareParameter<int>("relocation_interval", 0);
-    relocation_named_target_ = getOrDeclareParameter<std::string>("relocation_named_target", "ready");
+    in_place_adjustment_interval_ = has_parameter("in_place_adjustment_interval")
+                     ? get_parameter("in_place_adjustment_interval").get_value<int>()
+                     : getOrDeclareParameter<int>("relocation_interval", 0);
 
     // 这几项参数控制直线规划器的离散精度与接受阈值。
     cartesian_step_ = getOrDeclareParameter<double>("cartesian_step", 0.005);
@@ -181,7 +182,7 @@ public:
       tool_offset_.normalize();
     } else {
       tool_offset_.setRPY(0.0, 0.0, 0.0);
-        optimized_topic_ = getOrDeclareParameter<std::string>("optimized_topic", "/task_waypoints_optimized");
+    }
 
     // 这里订阅用户输入的轨迹点序列。
     // 注意：消息类型虽然还是 PoseArray，但本节点会显式忽略输入里的 orientation。
@@ -192,12 +193,11 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "MTC 节点已启动：监听 %s，规划组=%s，末端链路=%s，重定位间隔=%d，重定位目标=%s。",
+      "MTC 节点已启动：监听 %s，规划组=%s，末端链路=%s，原地姿态重整间隔=%d。",
       target_topic_.c_str(),
       planning_group_.c_str(),
       end_effector_link_.c_str(),
-      relocation_interval_,
-      relocation_named_target_.c_str());
+      in_place_adjustment_interval_);
   }
 
 private:
@@ -211,15 +211,15 @@ private:
   }
 
   // 上游如果传来了重复位置点，MTC 会白白多出无意义阶段。
-        waypoint_sub_ = create_subscription<proj_interfaces::msg::OptimizedWaypointTask>(
-          optimized_topic_,
+  // 因此这里先做一次位置去重，把“同一个物理点的占位姿态消息”折叠掉。
+  std::vector<geometry_msgs::msg::Point> collapsePhysicalPoints(const geometry_msgs::msg::PoseArray& message) const
   {
     std::vector<geometry_msgs::msg::Point> points;
     points.reserve(message.poses.size());
 
     for (const auto& pose : message.poses) {
       if (points.empty() || pointDistance(points.back(), pose.position) > kDuplicatePointDistance) {
-         optimized_topic_.c_str(),
+        points.push_back(pose.position);
       }
     }
 
@@ -245,7 +245,7 @@ private:
   }
 
   // 先根据一条参考线段构造“工具大方向朝向线段切向”的基础姿态。
-     std::string optimized_topic_;
+  // 这个基础姿态还不是最终姿态，后面会围绕切向继续做 roll 采样。
   tf2::Quaternion buildBaseOrientation(const geometry_msgs::msg::Point& from,
                                        const geometry_msgs::msg::Point& to) const
   {
@@ -339,25 +339,50 @@ private:
     return planner;
   }
 
-  // 当长路径逐步把机器人推向坏构型时，插入一个命名姿态重定位阶段，
-  // 给 OMPL 一次重新整理冗余自由度的机会，再继续回到后续工艺点。
-  std::unique_ptr<mtc::stages::MoveTo> createRelocationStage(
+  // 当长路径逐步把机器人推向坏构型时，不再让机械臂回到 ready。
+  // 相反，我们在“当前物理点”原地插入一个姿态重整阶段：
+  // 1. 位置保持不变；
+  // 2. 只尝试切换到更适合下一段的姿态候选；
+  // 3. 让笛卡尔求解器沿同一点完成 orientation 调整。
+  std::unique_ptr<mtc::Alternatives> createInPlaceAdjustmentStage(
     std::size_t point_index,
-    const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner) const
+    const std::vector<geometry_msgs::msg::Point>& points,
+    const std::string& frame_id,
+    const std::shared_ptr<mtc::solvers::CartesianPath>& cartesian_planner) const
   {
-    auto move_stage = std::make_unique<mtc::stages::MoveTo>(
-      "relocate_before_point_" + std::to_string(point_index), free_planner);
+    const std::size_t anchor_index = point_index - 1;
+    auto alternatives = std::make_unique<mtc::Alternatives>(
+      "reorient_at_point_" + std::to_string(anchor_index) + "_for_point_" + std::to_string(point_index));
 
-    move_stage->setGroup(planning_group_);
-    move_stage->setGoal(relocation_named_target_);
-    move_stage->setTimeout(stage_timeout_seconds_);
-    move_stage->properties().set("marker_ns", "mtc_waypoint_relocation");
-    return move_stage;
+    const auto orientation_candidates = sampleOrientationCandidates(point_index, points);
+    const auto& anchor_point = points[anchor_index];
+
+    for (std::size_t candidate_index = 0; candidate_index < orientation_candidates.size(); ++candidate_index) {
+      geometry_msgs::msg::PoseStamped target_pose;
+      target_pose.header.frame_id = frame_id;
+      target_pose.pose.position = anchor_point;
+      target_pose.pose.orientation = orientation_candidates[candidate_index];
+
+      auto move_stage = std::make_unique<mtc::stages::MoveTo>(
+        "reorient_at_point_" + std::to_string(anchor_index) + "_candidate_" + std::to_string(candidate_index),
+        cartesian_planner);
+
+      move_stage->setGroup(planning_group_);
+      move_stage->setIKFrame(end_effector_link_);
+      move_stage->setGoal(target_pose);
+      move_stage->setTimeout(stage_timeout_seconds_);
+      move_stage->properties().set("marker_ns", "mtc_waypoint_reorientation");
+
+      alternatives->add(std::move(move_stage));
+    }
+
+    return alternatives;
   }
 
-  bool shouldInsertRelocationBeforePoint(std::size_t point_index) const
+  bool shouldInsertInPlaceAdjustmentBeforePoint(std::size_t point_index) const
   {
-    return relocation_interval_ > 0 && point_index > 0 && point_index % static_cast<std::size_t>(relocation_interval_) == 0;
+    return in_place_adjustment_interval_ > 0 && point_index > 0 &&
+           point_index % static_cast<std::size_t>(in_place_adjustment_interval_) == 0;
   }
 
   // 把一个“目标点 + 若干姿态候选”打包成一个 Alternatives 容器。
@@ -433,12 +458,12 @@ private:
     const auto free_planner = createFreePlanner();
 
     for (std::size_t point_index = 0; point_index < points.size(); ++point_index) {
-      const bool insert_relocation = shouldInsertRelocationBeforePoint(point_index);
-      if (insert_relocation) {
-        task.add(createRelocationStage(point_index, free_planner));
+      const bool insert_in_place_adjustment = shouldInsertInPlaceAdjustmentBeforePoint(point_index);
+      if (insert_in_place_adjustment) {
+        task.add(createInPlaceAdjustmentStage(point_index, points, frame_id, cartesian_planner));
       }
 
-      const bool use_free = (point_index == 0) || insert_relocation;
+      const bool use_free = (point_index == 0);
       task.add(createPointAlternativesStage(point_index, points, frame_id, cartesian_planner, free_planner, use_free));
     }
 
@@ -540,8 +565,7 @@ private:
   double pitch_range_degrees_;
   int max_solutions_;
   double stage_timeout_seconds_;
-  int relocation_interval_;
-  std::string relocation_named_target_;
+  int in_place_adjustment_interval_;
   double cartesian_step_;
   double cartesian_min_fraction_;
   double max_velocity_scale_;

@@ -35,8 +35,6 @@ def generate_launch_description():
                     {"stage_timeout_seconds": 6.0},
                     {"cartesian_step": 0.005},
                     {"cartesian_min_fraction": 0.98},
-                    {"totg_path_tolerance": 0.0},
-                    {"ompl.totg.path_tolerance": 0.0},
                     {"max_solutions": 1},
                     {"in_place_adjustment_interval": 6},
                     {"auto_execute": False},
