@@ -7,6 +7,8 @@ endif()
 
 # find dependencies
 find_package(ament_cmake REQUIRED)
+find_package(moveit_core REQUIRED)
+find_package(moveit_ros_planning REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(moveit_msgs REQUIRED)
@@ -17,12 +19,17 @@ find_package(shape_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(proj_interfaces REQUIRED)
+
+include_directories(include)
+
 add_executable(test_planner src/test_planner.cpp)
 add_executable(cartesian_node src/cartesian_execution_node.cpp)
 add_executable(add_stl_node src/add_stl_node.cpp)
 add_executable(waypoint_pub_node src/waypoint_pub_node.cpp)
 add_executable(chomp_global_waypoint_node src/chomp_global_waypoint_node.cpp)
 add_executable(mtc_linear_waypoint_node src/mtc_linear_waypoint_node.cpp)
+add_executable(waypoint_orientation_prefilter_node src/waypoint_orientation_prefilter_node.cpp)
 # 链接库
 ament_target_dependencies(add_stl_node
   rclcpp
@@ -56,6 +63,16 @@ ament_target_dependencies(
   geometry_msgs
   moveit_msgs
   moveit_task_constructor_core
+  proj_interfaces
+)
+ament_target_dependencies(
+  waypoint_orientation_prefilter_node
+  rclcpp
+  geometry_msgs
+  geometric_shapes
+  moveit_core
+  moveit_ros_planning
+  proj_interfaces
   tf2
 )
 ament_target_dependencies(
@@ -87,8 +104,15 @@ install(TARGETS
   mtc_linear_waypoint_node
   DESTINATION lib/${PROJECT_NAME}
 )
+install(TARGETS
+  waypoint_orientation_prefilter_node
+  DESTINATION lib/${PROJECT_NAME}
+)
 install(TARGETS cartesian_node
   DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY include/
+  DESTINATION include
+)
 install(DIRECTORY launch
   DESTINATION share/${PROJECT_NAME}
 )
