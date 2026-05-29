@@ -35,6 +35,7 @@ def generate_launch_description():
                     {"cartesian_min_fraction": 0.98},
                     {"max_velocity_scale": 0.1},
                     {"max_acceleration_scale": 0.1},
+                    {"enable_mtc_preview": False},
                     {"local_reseed_attempts": 6},
                     {"local_reseed_distance": 0.25},
                     {"auto_execute": False},

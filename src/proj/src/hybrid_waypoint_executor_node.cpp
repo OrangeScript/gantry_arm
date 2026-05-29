@@ -129,6 +129,7 @@ public:
     max_acceleration_scale_ = getOrDeclareParameter<double>("max_acceleration_scale", 0.1);
     stage_timeout_seconds_ = getOrDeclareParameter<double>("stage_timeout_seconds", 4.0);
     preview_execute_ = getOrDeclareParameter<bool>("auto_execute", false);
+    enable_mtc_preview_ = getOrDeclareParameter<bool>("enable_mtc_preview", false);
     local_reseed_attempts_ = getOrDeclareParameter<int>("local_reseed_attempts", 6);
     local_reseed_distance_ = getOrDeclareParameter<double>("local_reseed_distance", 0.25);
     orientation_reference_axis_ = getOrDeclareParameter<std::vector<double>>(
@@ -156,11 +157,12 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "Hybrid waypoint executor ready: topic=%s, group=%s, eef=%s, auto_execute=%s",
+      "Hybrid waypoint executor ready: topic=%s, group=%s, eef=%s, auto_execute=%s, mtc_preview=%s",
       target_topic_.c_str(),
       planning_group_.c_str(),
       end_effector_link_.c_str(),
-      preview_execute_ ? "true" : "false");
+      preview_execute_ ? "true" : "false",
+      enable_mtc_preview_ ? "true" : "false");
   }
 
 private:
@@ -689,15 +691,21 @@ private:
       return;
     }
 
-    task_ = buildPreviewTask(best_result->start_state, best_result->target_poses, best_result->trajectories);
-    try {
-      task_.init();
-      const auto result = task_.plan(1);
-      if (result == moveit::core::MoveItErrorCode::SUCCESS && !task_.solutions().empty()) {
-        task_.introspection().publishSolution(*task_.solutions().front());
+    if (enable_mtc_preview_) {
+      task_ = buildPreviewTask(best_result->start_state, best_result->target_poses, best_result->trajectories);
+      try {
+        task_.init();
+        const auto result = task_.plan(1);
+        if (result == moveit::core::MoveItErrorCode::SUCCESS && !task_.solutions().empty()) {
+          task_.introspection().publishSolution(*task_.solutions().front());
+        } else {
+          RCLCPP_WARN(
+            get_logger(),
+            "MTC preview task failed independently of the online stepwise planner. This preview re-solves from scratch and does not reuse local reseed decisions.");
+        }
+      } catch (const std::exception& exception) {
+        RCLCPP_WARN(get_logger(), "Preview task generation failed: %s", exception.what());
       }
-    } catch (const std::exception& exception) {
-      RCLCPP_WARN(get_logger(), "Preview task generation failed: %s", exception.what());
     }
 
     RCLCPP_INFO(
@@ -740,6 +748,7 @@ private:
   double max_acceleration_scale_;
   double stage_timeout_seconds_;
   bool preview_execute_;
+  bool enable_mtc_preview_;
   int local_reseed_attempts_;
   double local_reseed_distance_;
   std::vector<double> orientation_reference_axis_;
