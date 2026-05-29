@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <geometry_msgs/msg/point.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/quaternion.hpp>
 #include <moveit/move_group_interface/move_group_interface.hpp>
@@ -31,7 +32,15 @@
 #include <tf2/LinearMath/Matrix3x3.hpp>
 #include <tf2/LinearMath/Quaternion.hpp>
 #include <tf2/LinearMath/Vector3.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
 #include <visualization_msgs/msg/marker_array.hpp>
+
+#if __has_include(<tf2_geometry_msgs/tf2_geometry_msgs.hpp>)
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+#else
+#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
+#endif
 
 #if __has_include(<moveit/planning_scene_monitor/planning_scene_monitor.hpp>)
 #include <moveit/planning_scene_monitor/planning_scene_monitor.hpp>
@@ -55,6 +64,22 @@ geometry_msgs::msg::Quaternion toQuaternionMsg(const tf2::Quaternion& quaternion
   message.z = quaternion.z();
   message.w = quaternion.w();
   return message;
+}
+
+tf2::Quaternion toTfQuaternion(const geometry_msgs::msg::Quaternion& quaternion)
+{
+  return tf2::Quaternion(quaternion.x, quaternion.y, quaternion.z, quaternion.w);
+}
+
+double quaternionAngularDistance(const geometry_msgs::msg::Quaternion& lhs,
+                                 const geometry_msgs::msg::Quaternion& rhs)
+{
+  tf2::Quaternion left = toTfQuaternion(lhs);
+  tf2::Quaternion right = toTfQuaternion(rhs);
+  left.normalize();
+  right.normalize();
+  const double dot = std::clamp(std::abs(left.dot(right)), 0.0, 1.0);
+  return 2.0 * std::acos(dot);
 }
 
 double pointDistance(const geometry_msgs::msg::Point& lhs, const geometry_msgs::msg::Point& rhs)
@@ -133,6 +158,8 @@ public:
 
   explicit HybridWeldTaskServerNode(const rclcpp::NodeOptions& options)
   : Node("hybrid_weld_task_server_node", options)
+  , tf_buffer_(get_clock())
+  , tf_listener_(tf_buffer_)
   {
     planning_group_ = getOrDeclareParameter<std::string>("planning_group", "whole");
     end_effector_link_ = getOrDeclareParameter<std::string>("end_effector_link", "eef");
@@ -146,6 +173,9 @@ public:
     cartesian_step_ = getOrDeclareParameter<double>("cartesian_step", 0.005);
     beam_width_ = getOrDeclareParameter<int>("beam_width", 8);
     roll_samples_ = getOrDeclareParameter<int>("roll_samples", 16);
+    approach_roll_samples_ = getOrDeclareParameter<int>("approach_roll_samples", 8);
+    approach_beam_width_ = getOrDeclareParameter<int>("approach_beam_width", 3);
+    approach_nullspace_samples_ = getOrDeclareParameter<int>("approach_nullspace_samples", 4);
     nullspace_samples_per_step_ = getOrDeclareParameter<int>("nullspace_samples_per_step", 6);
     nullspace_samples_at_start_ = getOrDeclareParameter<int>("nullspace_samples_at_start", 32);
     local_reseed_distance_ = getOrDeclareParameter<double>("local_reseed_distance", 0.18);
@@ -164,6 +194,10 @@ public:
     joint_limit_weight_ = getOrDeclareParameter<double>("joint_limit_weight", 0.05);
     roll_distance_weight_ = getOrDeclareParameter<double>("roll_distance_weight", 0.2);
     free_plan_weight_ = getOrDeclareParameter<double>("free_plan_weight", 0.2);
+    pose_goal_tolerance_ = getOrDeclareParameter<double>("pose_goal_tolerance", 0.01);
+    orientation_goal_tolerance_ = getOrDeclareParameter<double>("orientation_goal_tolerance", 0.08);
+    tf_timeout_seconds_ = getOrDeclareParameter<double>("tf_timeout_seconds", 0.25);
+    enable_fast_pose_approach_ = getOrDeclareParameter<bool>("enable_fast_pose_approach", true);
 
     orientation_reference_axis_ = getOrDeclareParameter<std::vector<double>>(
       "orientation_reference_axis", std::vector<double>{ 0.0, 0.0, -1.0 });
@@ -178,7 +212,8 @@ public:
     }
 
     display_trajectory_pub_ = create_publisher<moveit_msgs::msg::DisplayTrajectory>(output_trajectory_topic_, 10);
-    marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(output_marker_topic_, 10);
+    marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+      output_marker_topic_, rclcpp::QoS(10).transient_local());
 
     action_server_ = rclcpp_action::create_server<ExecuteHybridWeldTask>(
       this,
@@ -251,6 +286,7 @@ private:
     moveit_msgs::msg::RobotState start_state;
     std::vector<moveit_msgs::msg::RobotTrajectory> trajectories;
     std::vector<TaskPoint> points;
+    std::string frame_id;
     double best_cost{ 0.0 };
     std::size_t completed_segments{ 0 };
     std::string failed_stage;
@@ -406,9 +442,14 @@ private:
       [&]() { return goal_handle->is_canceling(); });
 
     publishDisplayTrajectory(plan_output.start_state, plan_output.trajectories);
-    publishMarkers(plan_output.points, plan_output.completed_segments, goal->task.header.frame_id);
 
     if (!planned) {
+      publishMarkers(
+        plan_output.points,
+        plan_output.completed_segments,
+        plan_output.completed_segments,
+        plan_output.frame_id,
+        true);
       finish_with_error(
         plan_output.message.empty() ? "Hybrid weld planning failed." : plan_output.message,
         plan_output.failed_stage.empty() ? "planning" : plan_output.failed_stage,
@@ -416,6 +457,8 @@ private:
         goal_handle->is_canceling());
       return;
     }
+
+    publishMarkers(plan_output.points, plan_output.completed_segments, noActiveSegment(), plan_output.frame_id, false);
 
     if (!goal->execute) {
       result->success = true;
@@ -465,18 +508,24 @@ private:
   {
     const std::string frame_id =
       goal.task.header.frame_id.empty() ? pose_reference_frame_ : goal.task.header.frame_id;
-    if (frame_id != pose_reference_frame_) {
+    output.frame_id = pose_reference_frame_;
+
+    try {
+      output.points = parseTaskPoints(goal, frame_id);
+    } catch (const tf2::TransformException& exception) {
       output.failed_stage = "input_frame";
-      output.message = "Input frame '" + frame_id + "' does not match pose_reference_frame '" + pose_reference_frame_ + "'.";
+      output.message = "Failed to transform task points from '" + frame_id + "' to '" + pose_reference_frame_ +
+                       "': " + exception.what();
       return false;
     }
 
-    output.points = parseTaskPoints(goal);
     if (output.points.size() < 2) {
       output.failed_stage = "input_points";
       output.message = "At least two non-duplicate task points are required.";
       return false;
     }
+
+    publishMarkers(output.points, 0, 0, output.frame_id, false);
 
     for (std::size_t index = 0; index + 1 < output.points.size(); ++index) {
       if (pointDistance(output.points[index].position, output.points[index + 1].position) < kDuplicatePointDistance) {
@@ -505,6 +554,7 @@ private:
     }
 
     publish_feedback("planning_approach", 0, 0.05F);
+    publishMarkers(output.points, 0, 0, output.frame_id, false);
     auto beam = planApproachToFirstPoint(
       move_group,
       *current_state,
@@ -521,6 +571,7 @@ private:
       }
       return false;
     }
+    publishMarkers(output.points, 0, 0, output.frame_id, false);
 
     const std::size_t total_segments = output.points.size() - 1;
     for (std::size_t segment_index = 0; segment_index < total_segments; ++segment_index) {
@@ -534,6 +585,7 @@ private:
       const float progress = static_cast<float>(0.10 + 0.80 * static_cast<double>(segment_index) /
                                                          static_cast<double>(std::max<std::size_t>(1, total_segments)));
       publish_feedback("planning_segment", segment_index, progress);
+      publishMarkers(output.points, output.completed_segments, segment_index, output.frame_id, false);
 
       if (!output.points[segment_index].linear_to_next) {
         beam = planFreeTransitionToPoint(
@@ -586,6 +638,12 @@ private:
       }
 
       output.completed_segments = segment_index + 1;
+      publishMarkers(
+        output.points,
+        output.completed_segments,
+        segment_index + 1 < total_segments ? segment_index + 1 : noActiveSegment(),
+        output.frame_id,
+        false);
     }
 
     std::sort(beam.begin(), beam.end(), [](const BeamState& lhs, const BeamState& rhs) {
@@ -599,14 +657,15 @@ private:
     return true;
   }
 
-  std::vector<TaskPoint> parseTaskPoints(const ExecuteHybridWeldTask::Goal& goal) const
+  std::vector<TaskPoint> parseTaskPoints(const ExecuteHybridWeldTask::Goal& goal,
+                                         const std::string& source_frame) const
   {
     std::vector<TaskPoint> points;
     points.reserve(goal.task.points.size());
 
     for (const auto& input_point : goal.task.points) {
       TaskPoint point;
-      point.position = input_point.pose.position;
+      point.position = transformPoint(input_point.pose.position, source_frame);
       point.linear_to_next = input_point.linear_to_next;
 
       if (!points.empty() && pointDistance(points.back().position, point.position) < kDuplicatePointDistance) {
@@ -622,6 +681,25 @@ private:
     return points;
   }
 
+  geometry_msgs::msg::Point transformPoint(const geometry_msgs::msg::Point& point,
+                                           const std::string& source_frame) const
+  {
+    if (source_frame.empty() || source_frame == pose_reference_frame_) {
+      return point;
+    }
+
+    geometry_msgs::msg::PointStamped stamped_point;
+    stamped_point.header.frame_id = source_frame;
+    stamped_point.header.stamp = rclcpp::Time(0);
+    stamped_point.point = point;
+
+    const auto transformed = tf_buffer_.transform(
+      stamped_point,
+      pose_reference_frame_,
+      tf2::durationFromSec(tf_timeout_seconds_));
+    return transformed.point;
+  }
+
   std::vector<BeamState> planApproachToFirstPoint(
     const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
     const moveit::core::RobotState& current_state,
@@ -634,12 +712,81 @@ private:
     (void)velocity_scale;
     (void)acceleration_scale;
 
+    std::vector<BeamState> beam;
+    const std::size_t target_beam =
+      static_cast<std::size_t>(std::max(1, std::min(beam_width_, approach_beam_width_)));
+    move_group->setPlanningTime(approach_planning_time_);
+
+    if (enable_fast_pose_approach_) {
+      const auto roll_samples = buildCenteredRollSamples(std::max(1, approach_roll_samples_));
+      for (double roll : roll_samples) {
+        if (beam.size() >= target_beam) {
+          break;
+        }
+
+        const auto target_pose = makeTargetPose(points.front().position, points[1].position, points.front().position, roll);
+        moveit_msgs::msg::RobotTrajectory approach_trajectory;
+        moveit::core::RobotState end_state(current_state);
+        if (!planToPose(move_group, current_state, target_pose, approach_trajectory, end_state)) {
+          continue;
+        }
+
+        BeamState beam_state(end_state);
+        beam_state.trajectories.push_back(std::move(approach_trajectory));
+        beam_state.cost = free_plan_weight_ * groupJointDistance(current_state, end_state, joint_model_group) +
+                          joint_limit_weight_ * jointLimitPenalty(end_state, joint_model_group) +
+                          roll_distance_weight_ * angularDistance(roll, 0.0);
+        beam_state.roll = roll;
+        beam.push_back(std::move(beam_state));
+      }
+    }
+
+    appendReachableStartCandidates(
+      move_group,
+      current_state,
+      joint_model_group,
+      points,
+      approach_nullspace_samples_,
+      target_beam,
+      beam);
+
+    if (beam.empty() && nullspace_samples_at_start_ > approach_nullspace_samples_) {
+      appendReachableStartCandidates(
+        move_group,
+        current_state,
+        joint_model_group,
+        points,
+        nullspace_samples_at_start_,
+        target_beam,
+        beam);
+    }
+
+    if (beam.empty()) {
+      failure_message =
+        "No reachable first-point approach was found. Check the input frame, first point reachability, and tool axis.";
+    } else {
+      std::sort(beam.begin(), beam.end(), [](const BeamState& lhs, const BeamState& rhs) {
+        return lhs.cost < rhs.cost;
+      });
+    }
+    return beam;
+  }
+
+  void appendReachableStartCandidates(
+    const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
+    const moveit::core::RobotState& current_state,
+    const moveit::core::JointModelGroup* joint_model_group,
+    const std::vector<TaskPoint>& points,
+    int reseed_attempts,
+    std::size_t target_beam,
+    std::vector<BeamState>& beam)
+  {
     auto candidates = generateStartCandidates(
       current_state,
       joint_model_group,
       points.front().position,
       points[1].position,
-      nullspace_samples_at_start_,
+      reseed_attempts,
       start_reseed_distance_,
       0.0,
       false);
@@ -648,12 +795,9 @@ private:
       return lhs.cost < rhs.cost;
     });
 
-    std::vector<BeamState> beam;
-    move_group->setPlanningTime(approach_planning_time_);
     const std::size_t max_attempts =
       std::min(candidates.size(), static_cast<std::size_t>(std::max(1, max_free_plan_candidates_)));
-
-    for (std::size_t index = 0; index < max_attempts && beam.size() < static_cast<std::size_t>(beam_width_); ++index) {
+    for (std::size_t index = 0; index < max_attempts && beam.size() < target_beam; ++index) {
       moveit_msgs::msg::RobotTrajectory approach_trajectory;
       moveit::core::RobotState end_state(current_state);
       if (!planToState(move_group, current_state, candidates[index].state, approach_trajectory, end_state)) {
@@ -667,11 +811,6 @@ private:
       beam_state.roll = candidates[index].roll;
       beam.push_back(std::move(beam_state));
     }
-
-    if (beam.empty()) {
-      failure_message = "No collision-free first-point IK candidate could be reached by free-space planning.";
-    }
-    return beam;
   }
 
   std::vector<BeamState> planCornerTransition(
@@ -1091,6 +1230,41 @@ private:
     return true;
   }
 
+  bool planToPose(
+    const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
+    const moveit::core::RobotState& start_state,
+    const geometry_msgs::msg::Pose& target_pose,
+    moveit_msgs::msg::RobotTrajectory& trajectory,
+    moveit::core::RobotState& end_state) const
+  {
+    move_group->clearPoseTargets();
+    move_group->setStartState(start_state);
+    move_group->setGoalPositionTolerance(pose_goal_tolerance_);
+    move_group->setGoalOrientationTolerance(orientation_goal_tolerance_);
+    move_group->setPoseTarget(target_pose, end_effector_link_);
+
+    mgi::MoveGroupInterface::Plan plan;
+    const auto plan_result = move_group->plan(plan);
+    move_group->clearPoseTargets();
+    if (plan_result != moveit::core::MoveItErrorCode::SUCCESS) {
+      return false;
+    }
+
+    end_state = start_state;
+    if (!applyTrajectoryEndpointToState(plan.trajectory, end_state)) {
+      return false;
+    }
+
+    const auto reached_pose = currentEndEffectorPose(end_state);
+    if (pointDistance(reached_pose.position, target_pose.position) > pose_goal_tolerance_ * 4.0 ||
+        quaternionAngularDistance(reached_pose.orientation, target_pose.orientation) > orientation_goal_tolerance_ * 4.0) {
+      return false;
+    }
+
+    trajectory = std::move(plan.trajectory);
+    return true;
+  }
+
   bool applyTrajectoryEndpointToState(const moveit_msgs::msg::RobotTrajectory& trajectory,
                                       moveit::core::RobotState& state) const
   {
@@ -1199,6 +1373,25 @@ private:
     return previous.dot(current) > 0.999;
   }
 
+  geometry_msgs::msg::Pose currentEndEffectorPose(const moveit::core::RobotState& state) const
+  {
+    moveit::core::RobotState state_copy(state);
+    state_copy.update();
+    const Eigen::Isometry3d& transform = state_copy.getGlobalLinkTransform(end_effector_link_);
+
+    geometry_msgs::msg::Pose pose;
+    pose.position.x = transform.translation().x();
+    pose.position.y = transform.translation().y();
+    pose.position.z = transform.translation().z();
+
+    const Eigen::Quaterniond quaternion(transform.linear());
+    pose.orientation.x = quaternion.x();
+    pose.orientation.y = quaternion.y();
+    pose.orientation.z = quaternion.z();
+    pose.orientation.w = quaternion.w();
+    return pose;
+  }
+
   double groupJointDistance(const moveit::core::RobotState& lhs,
                             const moveit::core::RobotState& rhs,
                             const moveit::core::JointModelGroup* joint_model_group) const
@@ -1290,7 +1483,11 @@ private:
     display_trajectory_pub_->publish(display);
   }
 
-  void publishMarkers(const std::vector<TaskPoint>& points, std::size_t completed_segments, std::string frame_id) const
+  void publishMarkers(const std::vector<TaskPoint>& points,
+                      std::size_t completed_segments,
+                      std::size_t active_segment,
+                      std::string frame_id,
+                      bool failed) const
   {
     if (frame_id.empty()) {
       frame_id = pose_reference_frame_;
@@ -1334,10 +1531,26 @@ private:
       sphere.scale.x = 0.035;
       sphere.scale.y = 0.035;
       sphere.scale.z = 0.035;
-      const bool completed = index <= completed_segments;
-      sphere.color.r = completed ? 0.05f : 0.9f;
-      sphere.color.g = completed ? 0.65f : 0.35f;
-      sphere.color.b = completed ? 0.25f : 0.1f;
+      const bool has_active = active_segment != noActiveSegment();
+      const bool active = has_active && (index == active_segment || index == active_segment + 1);
+      const bool completed = has_active ? index < completed_segments : index <= completed_segments;
+      if (failed && active) {
+        sphere.color.r = 0.95f;
+        sphere.color.g = 0.05f;
+        sphere.color.b = 0.05f;
+      } else if (active) {
+        sphere.color.r = 1.0f;
+        sphere.color.g = 0.78f;
+        sphere.color.b = 0.05f;
+      } else if (completed) {
+        sphere.color.r = 0.05f;
+        sphere.color.g = 0.65f;
+        sphere.color.b = 0.25f;
+      } else {
+        sphere.color.r = 0.9f;
+        sphere.color.g = 0.35f;
+        sphere.color.b = 0.1f;
+      }
       sphere.color.a = 0.9f;
       marker_array.markers.push_back(sphere);
     }
@@ -1350,11 +1563,18 @@ private:
     return std::max(min_value, std::min(value, max_value));
   }
 
+  static std::size_t noActiveSegment()
+  {
+    return std::numeric_limits<std::size_t>::max();
+  }
+
   rclcpp_action::Server<ExecuteHybridWeldTask>::SharedPtr action_server_;
   rclcpp::Publisher<moveit_msgs::msg::DisplayTrajectory>::SharedPtr display_trajectory_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
   rclcpp::TimerBase::SharedPtr init_timer_;
   planning_scene_monitor::PlanningSceneMonitorPtr planning_scene_monitor_;
+  tf2_ros::Buffer tf_buffer_;
+  tf2_ros::TransformListener tf_listener_;
 
   std::mutex execution_mutex_;
   std::mutex active_move_group_mutex_;
@@ -1372,6 +1592,9 @@ private:
   double cartesian_step_;
   int beam_width_;
   int roll_samples_;
+  int approach_roll_samples_;
+  int approach_beam_width_;
+  int approach_nullspace_samples_;
   int nullspace_samples_per_step_;
   int nullspace_samples_at_start_;
   double local_reseed_distance_;
@@ -1390,6 +1613,10 @@ private:
   double joint_limit_weight_;
   double roll_distance_weight_;
   double free_plan_weight_;
+  double pose_goal_tolerance_;
+  double orientation_goal_tolerance_;
+  double tf_timeout_seconds_;
+  bool enable_fast_pose_approach_;
 
   std::vector<double> orientation_reference_axis_;
   std::vector<double> tool_rpy_offset_;

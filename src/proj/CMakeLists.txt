@@ -113,6 +113,8 @@ ament_target_dependencies(
   moveit_ros_planning_interface
   proj_interfaces
   tf2
+  tf2_ros
+  tf2_geometry_msgs
   visualization_msgs
 )
 
