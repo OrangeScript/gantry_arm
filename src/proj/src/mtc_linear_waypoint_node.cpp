@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -130,6 +131,87 @@ std::vector<double> buildCenteredRollSamples(int roll_count)
 
   return values;
 }
+
+constexpr double kCandidateHeuristicCostStep = 1e-3;
+
+class OrderedPoseGenerator : public mtc::MonitoringGenerator
+{
+public:
+  OrderedPoseGenerator(const std::string& name,
+                       mtc::Stage* monitored_stage,
+                       geometry_msgs::msg::Point point,
+                       std::string frame_id,
+                       std::vector<geometry_msgs::msg::Quaternion> orientations)
+  : mtc::MonitoringGenerator(name, monitored_stage)
+  , point_(std::move(point))
+  , frame_id_(std::move(frame_id))
+  , orientations_(std::move(orientations))
+  {
+  }
+
+  void reset() override
+  {
+    jobs_.clear();
+    mtc::MonitoringGenerator::reset();
+  }
+
+  bool canCompute() const override
+  {
+    return !jobs_.empty();
+  }
+
+  void compute() override
+  {
+    if (jobs_.empty()) {
+      return;
+    }
+
+    CandidateJob job = jobs_.front();
+    jobs_.pop_front();
+
+    planning_scene::PlanningScenePtr scene = job.solution->end()->scene()->diff();
+
+    geometry_msgs::msg::PoseStamped target_pose;
+    target_pose.header.frame_id = frame_id_.empty() ? scene->getPlanningFrame() : frame_id_;
+    target_pose.pose.position = point_;
+    target_pose.pose.orientation = orientations_[job.candidate_index];
+
+    mtc::InterfaceState state(scene);
+    forwardProperties(*job.solution->end(), state);
+    state.properties().set("target_pose", target_pose);
+
+    mtc::SubTrajectory trajectory;
+    trajectory.setCost(static_cast<double>(job.candidate_index) * kCandidateHeuristicCostStep);
+    spawn(std::move(state), std::move(trajectory));
+
+    if (job.candidate_index + 1 < orientations_.size()) {
+      ++job.candidate_index;
+      jobs_.push_back(job);
+    }
+  }
+
+protected:
+  void onNewSolution(const mtc::SolutionBase& solution) override
+  {
+    if (orientations_.empty()) {
+      return;
+    }
+
+    jobs_.push_back(CandidateJob{ &solution, 0 });
+  }
+
+private:
+  struct CandidateJob
+  {
+    const mtc::SolutionBase* solution;
+    std::size_t candidate_index;
+  };
+
+  geometry_msgs::msg::Point point_;
+  std::string frame_id_;
+  std::vector<geometry_msgs::msg::Quaternion> orientations_;
+  std::deque<CandidateJob> jobs_;
+};
 }  // namespace
 
 class MtcLinearWaypointNode : public rclcpp::Node
@@ -146,7 +228,7 @@ public:
   {
     // 这几项参数描述“机器人和话题怎么接”。
     planning_group_ = getOrDeclareParameter<std::string>("planning_group", "whole");
-    end_effector_link_ = getOrDeclareParameter<std::string>("end_effector_link", "eef");
+    end_effector_link_ = getOrDeclareParameter<std::string>("end_effector_link", "torch_tcp_link");
     target_topic_ = getOrDeclareParameter<std::string>("target_topic", "/task_waypoints");
     pose_reference_frame_ = getOrDeclareParameter<std::string>("pose_reference_frame", "world");
 
@@ -344,69 +426,35 @@ private:
     return planner;
   }
 
-  std::unique_ptr<mtc::stages::MoveTo> createMoveToPoseStage(
-    const std::string& name,
-    const geometry_msgs::msg::PoseStamped& target_pose,
+  std::unique_ptr<mtc::SerialContainer> createPointSearchStage(
+    std::size_t point_index,
+    mtc::Stage* monitored_stage,
+    const geometry_msgs::msg::Point& target_point,
+    const std::string& frame_id,
+    const std::vector<geometry_msgs::msg::Quaternion>& orientation_candidates,
     const std::shared_ptr<mtc::solvers::PlannerInterface>& planner,
     const std::string& marker_ns) const
   {
-    auto move_stage = std::make_unique<mtc::stages::MoveTo>(name, planner);
-    move_stage->setGroup(planning_group_);
-    move_stage->setIKFrame(end_effector_link_);
-    move_stage->setGoal(target_pose);
-    move_stage->setTimeout(stage_timeout_seconds_);
-    move_stage->properties().set("marker_ns", marker_ns);
-    return move_stage;
-  }
-
-  std::unique_ptr<mtc::stages::ComputeIK> createLocalReseedIkStage(
-    std::size_t point_index,
-    std::size_t candidate_index,
-    mtc::Stage* monitored_stage,
-    const geometry_msgs::msg::PoseStamped& reseed_pose) const
-  {
-    auto generator = std::make_unique<mtc::stages::GeneratePose>(
-      "local_reseed_pose_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index));
-    generator->setMonitoredStage(monitored_stage);
-    generator->setPose(reseed_pose);
-
-    auto ik_stage = std::make_unique<mtc::stages::ComputeIK>(
-      "local_reseed_ik_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
-      std::move(generator));
-    ik_stage->setGroup(planning_group_);
-    ik_stage->setIKFrame(end_effector_link_);
-    ik_stage->setTimeout(stage_timeout_seconds_);
-    ik_stage->setMaxIKSolutions(static_cast<std::uint32_t>(std::max(2, local_reseed_max_ik_solutions_)));
-    ik_stage->setMinSolutionDistance(local_reseed_min_solution_distance_);
-    ik_stage->properties().configureInitFrom(mtc::Stage::INTERFACE, { "target_pose" });
-    ik_stage->properties().set("marker_ns", std::string("mtc_waypoint_local_reseed"));
-    return ik_stage;
-  }
-
-  std::unique_ptr<mtc::SerialContainer> createInitialReachStage(
-    std::size_t point_index,
-    std::size_t candidate_index,
-    mtc::Stage* monitored_stage,
-    const geometry_msgs::msg::PoseStamped& target_pose,
-    const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner) const
-  {
     auto sequence = std::make_unique<mtc::SerialContainer>(
-      "free_to_point_via_ik_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index));
+      "point_" + std::to_string(point_index) + "_search");
 
     auto connect_stage = std::make_unique<mtc::stages::Connect>(
-      "free_to_point_connect_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
-      mtc::stages::Connect::GroupPlannerVector{ { planning_group_, free_planner } });
+      "point_" + std::to_string(point_index) + "_connect",
+      mtc::stages::Connect::GroupPlannerVector{ { planning_group_, planner } });
     connect_stage->setTimeout(stage_timeout_seconds_);
-    connect_stage->properties().set("marker_ns", std::string("mtc_waypoint_path"));
+    connect_stage->properties().set("marker_ns", marker_ns);
     sequence->add(std::move(connect_stage));
 
+    auto generator = std::make_unique<OrderedPoseGenerator>(
+      "point_" + std::to_string(point_index) + "_ordered_pose_generator",
+      monitored_stage,
+      target_point,
+      frame_id,
+      orientation_candidates);
+
     auto ik_stage = std::make_unique<mtc::stages::ComputeIK>(
-      "free_to_point_ik_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
-      std::make_unique<mtc::stages::GeneratePose>(
-        "free_to_point_pose_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index)));
-    auto* generator = static_cast<mtc::stages::GeneratePose*>(ik_stage->wrapped());
-    generator->setMonitoredStage(monitored_stage);
-    generator->setPose(target_pose);
+      "point_" + std::to_string(point_index) + "_ik",
+      std::move(generator));
 
     ik_stage->setGroup(planning_group_);
     ik_stage->setIKFrame(end_effector_link_);
@@ -414,104 +462,46 @@ private:
     ik_stage->setMaxIKSolutions(static_cast<std::uint32_t>(std::max(2, local_reseed_max_ik_solutions_)));
     ik_stage->setMinSolutionDistance(local_reseed_min_solution_distance_);
     ik_stage->properties().configureInitFrom(mtc::Stage::INTERFACE, { "target_pose" });
-    ik_stage->properties().set("marker_ns", std::string("mtc_waypoint_path"));
+    ik_stage->properties().set("marker_ns", marker_ns);
     sequence->add(std::move(ik_stage));
 
     return sequence;
   }
 
-  std::unique_ptr<mtc::SerialContainer> createLocalReseedThenMoveStage(
-    std::size_t point_index,
-    std::size_t candidate_index,
-    const geometry_msgs::msg::Point& current_point,
-    const geometry_msgs::msg::PoseStamped& target_pose,
-    const std::shared_ptr<mtc::solvers::CartesianPath>& cartesian_planner,
-    const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner) const
-  {
-    auto sequence = std::make_unique<mtc::SerialContainer>(
-      "local_reseed_then_linear_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index));
-
-    geometry_msgs::msg::PoseStamped reseed_pose = target_pose;
-    reseed_pose.pose.position = current_point;
-
-    auto connect_stage = std::make_unique<mtc::stages::Connect>(
-      "local_reseed_connect_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
-      mtc::stages::Connect::GroupPlannerVector{ { planning_group_, free_planner } });
-    mtc::Stage* connect_stage_ptr = connect_stage.get();
-    connect_stage->setTimeout(stage_timeout_seconds_);
-    connect_stage->properties().set("marker_ns", std::string("mtc_waypoint_local_reseed"));
-    sequence->add(std::move(connect_stage));
-
-    sequence->add(createLocalReseedIkStage(point_index, candidate_index, connect_stage_ptr, reseed_pose));
-    sequence->add(createMoveToPoseStage(
-      "linear_after_local_reseed_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
-      target_pose,
-      std::static_pointer_cast<mtc::solvers::PlannerInterface>(cartesian_planner),
-      "mtc_waypoint_path"));
-
-    return sequence;
-  }
-
-  // 这里不能用 Fallbacks 包裹 MoveTo 这类 propagator 阶段。
-  // 原因是 MTC 的 Fallbacks 对 propagator 的“失败解”也会记成当前 job 已有解，
-  // 从而不再继续尝试后续候选，导致首个失败候选直接卡死整个点。
-  // 因此这里回到 Alternatives，让所有候选都能被真正枚举。
-  std::unique_ptr<mtc::Alternatives> createPointAlternativesStage(
+  // 比起一次性展开一整层 Alternatives，这里改成“Connect + 懒姿态生成 + ComputeIK”。
+  // OrderedPoseGenerator 会按启发式顺序逐个放出姿态候选，MTC 再根据当前累计代价继续 best-first 搜索。
+  // 这不是严格数学意义上的 A*，但在 MTC 里已经很接近“按代价优先、按需扩展”的搜索方式。
+  std::unique_ptr<mtc::SerialContainer> createPointSearchContainer(
     std::size_t point_index,
     const std::vector<geometry_msgs::msg::Point>& points,
     const std::string& frame_id,
-    mtc::Stage* initial_monitor_stage,
+    mtc::Stage* monitored_stage,
     const std::shared_ptr<mtc::solvers::CartesianPath>& cartesian_planner,
     const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner,
     bool use_free_planner) const
   {
-    auto alternatives = std::make_unique<mtc::Alternatives>(
-      "point_" + std::to_string(point_index) + "_alternatives");
-
     const auto orientation_candidates = sampleOrientationCandidates(point_index, points);
     const auto& point = points[point_index];
+    const auto chosen_planner = use_free_planner
+                                  ? std::static_pointer_cast<mtc::solvers::PlannerInterface>(free_planner)
+                                  : std::static_pointer_cast<mtc::solvers::PlannerInterface>(cartesian_planner);
+    const std::string marker_ns = use_free_planner ? "mtc_waypoint_initial" : "mtc_waypoint_path";
 
-    for (std::size_t candidate_index = 0; candidate_index < orientation_candidates.size(); ++candidate_index) {
-      geometry_msgs::msg::PoseStamped target_pose;
-      target_pose.header.frame_id = frame_id;
-      target_pose.pose.position = point;
-      target_pose.pose.orientation = orientation_candidates[candidate_index];
-
-      if (use_free_planner) {
-        alternatives->add(createInitialReachStage(
-          point_index,
-          candidate_index,
-          initial_monitor_stage,
-          target_pose,
-          free_planner));
-        continue;
-      }
-
-      alternatives->add(createMoveToPoseStage(
-        "linear_to_point_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
-        target_pose,
-        std::static_pointer_cast<mtc::solvers::PlannerInterface>(cartesian_planner),
-        "mtc_waypoint_path"));
-
-      if (enable_local_reseed_ && point_index > 0) {
-        alternatives->add(createLocalReseedThenMoveStage(
-          point_index,
-          candidate_index,
-          points[point_index - 1],
-          target_pose,
-          cartesian_planner,
-          free_planner));
-      }
-    }
-
-    return alternatives;
+    return createPointSearchStage(
+      point_index,
+      monitored_stage,
+      point,
+      frame_id,
+      orientation_candidates,
+      chosen_planner,
+      marker_ns);
   }
 
   // 这个方法负责真正组装整棵 MTC 任务树。
   // 任务结构非常直接：
   // 1. CurrentState 作为起点；
-  // 2. 每个路径点对应一个 Alternatives 容器；
-  // 3. 每个 Alternatives 容器里包含“直接到点”和“局部重播种后到点”的候选分支。
+  // 2. 每个路径点对应一个串行搜索容器；
+  // 3. 容器内部用 Connect + 懒姿态生成 + ComputeIK，按启发式顺序逐步扩展候选。
   // 这样一来，只有当每个点都至少有一个姿态候选可与前后阶段连成完整路径时，
   // 整个任务才会成功产生解。
   Task createTask(const std::vector<geometry_msgs::msg::Point>& points, const std::string& frame_id) const
@@ -526,7 +516,7 @@ private:
     task.enableIntrospection(true);
 
     auto current_state = std::make_unique<mtc::stages::CurrentState>("current_state");
-    mtc::Stage* current_state_ptr = current_state.get();
+    mtc::Stage* previous_stage = current_state.get();
     task.add(std::move(current_state));
 
     const auto cartesian_planner = createCartesianPlanner();
@@ -535,14 +525,16 @@ private:
 
     for (std::size_t point_index = 0; point_index < points.size(); ++point_index) {
       const bool use_free = (point_index == 0);
-      task.add(createPointAlternativesStage(
+      auto point_stage = createPointSearchContainer(
         point_index,
         points,
         frame_id,
-        current_state_ptr,
+        previous_stage,
         cartesian_planner,
         free_planner,
-        use_free));
+        use_free);
+      previous_stage = point_stage.get();
+      task.add(std::move(point_stage));
     }
 
     return task;
