@@ -81,33 +81,6 @@ tf2::Vector3 normalizedOrFallback(const std::vector<double>& values, const tf2::
 // 让采样顺序优先从“接近 0 偏转”的候选开始。
 // 这样在只需要第一条完整解时，MTC 更容易先命中较自然、较平滑的姿态分支，
 // 而不是把大量时间花在极端 roll / pitch 组合上。
-std::vector<double> buildCenteredPitchSamples(int pitch_count, double pitch_range_rad)
-{
-  std::vector<double> values;
-  values.reserve(static_cast<std::size_t>(std::max(1, pitch_count)));
-
-  if (pitch_count <= 1) {
-    values.push_back(0.0);
-    return values;
-  }
-
-  for (int pitch_index = 0; pitch_index < pitch_count; ++pitch_index) {
-    const double pitch_ratio = static_cast<double>(pitch_index) / static_cast<double>(pitch_count - 1);
-    values.push_back(-pitch_range_rad + 2.0 * pitch_range_rad * pitch_ratio);
-  }
-
-  std::stable_sort(values.begin(), values.end(), [](double lhs, double rhs) {
-    const double lhs_abs = std::abs(lhs);
-    const double rhs_abs = std::abs(rhs);
-    if (std::abs(lhs_abs - rhs_abs) < kTinyValue) {
-      return lhs > rhs;
-    }
-    return lhs_abs < rhs_abs;
-  });
-
-  return values;
-}
-
 std::vector<double> buildCenteredRollSamples(int roll_count)
 {
   std::vector<double> values;
@@ -132,86 +105,6 @@ std::vector<double> buildCenteredRollSamples(int roll_count)
   return values;
 }
 
-constexpr double kCandidateHeuristicCostStep = 1e-3;
-
-class OrderedPoseGenerator : public mtc::MonitoringGenerator
-{
-public:
-  OrderedPoseGenerator(const std::string& name,
-                       mtc::Stage* monitored_stage,
-                       geometry_msgs::msg::Point point,
-                       std::string frame_id,
-                       std::vector<geometry_msgs::msg::Quaternion> orientations)
-  : mtc::MonitoringGenerator(name, monitored_stage)
-  , point_(std::move(point))
-  , frame_id_(std::move(frame_id))
-  , orientations_(std::move(orientations))
-  {
-  }
-
-  void reset() override
-  {
-    jobs_.clear();
-    mtc::MonitoringGenerator::reset();
-  }
-
-  bool canCompute() const override
-  {
-    return !jobs_.empty();
-  }
-
-  void compute() override
-  {
-    if (jobs_.empty()) {
-      return;
-    }
-
-    CandidateJob job = jobs_.front();
-    jobs_.pop_front();
-
-    planning_scene::PlanningScenePtr scene = job.solution->end()->scene()->diff();
-
-    geometry_msgs::msg::PoseStamped target_pose;
-    target_pose.header.frame_id = frame_id_.empty() ? scene->getPlanningFrame() : frame_id_;
-    target_pose.pose.position = point_;
-    target_pose.pose.orientation = orientations_[job.candidate_index];
-
-    mtc::InterfaceState state(scene);
-    forwardProperties(*job.solution->end(), state);
-    state.properties().set("target_pose", target_pose);
-
-    mtc::SubTrajectory trajectory;
-    trajectory.setCost(static_cast<double>(job.candidate_index) * kCandidateHeuristicCostStep);
-    spawn(std::move(state), std::move(trajectory));
-
-    if (job.candidate_index + 1 < orientations_.size()) {
-      ++job.candidate_index;
-      jobs_.push_back(job);
-    }
-  }
-
-protected:
-  void onNewSolution(const mtc::SolutionBase& solution) override
-  {
-    if (orientations_.empty()) {
-      return;
-    }
-
-    jobs_.push_back(CandidateJob{ &solution, 0 });
-  }
-
-private:
-  struct CandidateJob
-  {
-    const mtc::SolutionBase* solution;
-    std::size_t candidate_index;
-  };
-
-  geometry_msgs::msg::Point point_;
-  std::string frame_id_;
-  std::vector<geometry_msgs::msg::Quaternion> orientations_;
-  std::deque<CandidateJob> jobs_;
-};
 }  // namespace
 
 class MtcLinearWaypointNode : public rclcpp::Node
@@ -367,40 +260,6 @@ private:
   // 对每个路径点，围绕参考切向做 roll × pitch 网格采样，生成更多姿态候选。
   // roll 在全圆均匀分布；pitch 在 ±pitch_range_degrees_ 范围内线性分布。
   // 这些候选会被塞进 MTC Alternatives 容器，只要任意一个可行，MTC 就保留。
-  std::vector<geometry_msgs::msg::Quaternion> sampleOrientationCandidates(
-    std::size_t point_index,
-    const std::vector<geometry_msgs::msg::Point>& points) const
-  {
-    const auto [from, to] = referenceSegmentForPoint(point_index, points);
-    const tf2::Quaternion base_orientation = buildBaseOrientation(from, to);
-
-    const int roll_count = std::max(1, num_roll_samples_);
-    const int pitch_count = std::max(1, num_pitch_samples_);
-    const double pitch_range_rad = pitch_range_degrees_ * kPi / 180.0;
-    const auto pitch_samples = buildCenteredPitchSamples(pitch_count, pitch_range_rad);
-    const auto roll_samples = buildCenteredRollSamples(roll_count);
-
-    std::vector<geometry_msgs::msg::Quaternion> candidates;
-    candidates.reserve(static_cast<std::size_t>(roll_count * pitch_count));
-
-    for (double pitch : pitch_samples) {
-      tf2::Quaternion local_pitch;
-      local_pitch.setRPY(0.0, pitch, 0.0);
-      local_pitch.normalize();
-
-      for (double roll : roll_samples) {
-        tf2::Quaternion local_roll;
-        local_roll.setRPY(roll, 0.0, 0.0);
-        local_roll.normalize();
-
-        tf2::Quaternion candidate = base_orientation * local_pitch * local_roll * tool_offset_;
-        candidate.normalize();
-        candidates.push_back(toQuaternionMsg(candidate));
-      }
-    }
-
-    return candidates;
-  }
 
   // MTC 的 CartesianPath 求解器负责“线性笛卡尔插补 + 碰撞检查 + 最小覆盖率要求”。
   // 我们把它单独封成方法，是为了后面如果要统一调整步长、速度、最小覆盖率，
@@ -426,76 +285,10 @@ private:
     return planner;
   }
 
-  std::unique_ptr<mtc::SerialContainer> createPointSearchStage(
-    std::size_t point_index,
-    mtc::Stage* monitored_stage,
-    const geometry_msgs::msg::Point& target_point,
-    const std::string& frame_id,
-    const std::vector<geometry_msgs::msg::Quaternion>& orientation_candidates,
-    const std::shared_ptr<mtc::solvers::PlannerInterface>& planner,
-    const std::string& marker_ns) const
-  {
-    auto sequence = std::make_unique<mtc::SerialContainer>(
-      "point_" + std::to_string(point_index) + "_search");
-
-    auto connect_stage = std::make_unique<mtc::stages::Connect>(
-      "point_" + std::to_string(point_index) + "_connect",
-      mtc::stages::Connect::GroupPlannerVector{ { planning_group_, planner } });
-    connect_stage->setTimeout(stage_timeout_seconds_);
-    connect_stage->properties().set("marker_ns", marker_ns);
-    sequence->add(std::move(connect_stage));
-
-    auto generator = std::make_unique<OrderedPoseGenerator>(
-      "point_" + std::to_string(point_index) + "_ordered_pose_generator",
-      monitored_stage,
-      target_point,
-      frame_id,
-      orientation_candidates);
-
-    auto ik_stage = std::make_unique<mtc::stages::ComputeIK>(
-      "point_" + std::to_string(point_index) + "_ik",
-      std::move(generator));
-
-    ik_stage->setGroup(planning_group_);
-    ik_stage->setIKFrame(end_effector_link_);
-    ik_stage->setTimeout(stage_timeout_seconds_);
-    ik_stage->setMaxIKSolutions(static_cast<std::uint32_t>(std::max(2, local_reseed_max_ik_solutions_)));
-    ik_stage->setMinSolutionDistance(local_reseed_min_solution_distance_);
-    ik_stage->properties().configureInitFrom(mtc::Stage::INTERFACE, { "target_pose" });
-    ik_stage->properties().set("marker_ns", marker_ns);
-    sequence->add(std::move(ik_stage));
-
-    return sequence;
-  }
 
   // 比起一次性展开一整层 Alternatives，这里改成“Connect + 懒姿态生成 + ComputeIK”。
   // OrderedPoseGenerator 会按启发式顺序逐个放出姿态候选，MTC 再根据当前累计代价继续 best-first 搜索。
   // 这不是严格数学意义上的 A*，但在 MTC 里已经很接近“按代价优先、按需扩展”的搜索方式。
-  std::unique_ptr<mtc::SerialContainer> createPointSearchContainer(
-    std::size_t point_index,
-    const std::vector<geometry_msgs::msg::Point>& points,
-    const std::string& frame_id,
-    mtc::Stage* monitored_stage,
-    const std::shared_ptr<mtc::solvers::CartesianPath>& cartesian_planner,
-    const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner,
-    bool use_free_planner) const
-  {
-    const auto orientation_candidates = sampleOrientationCandidates(point_index, points);
-    const auto& point = points[point_index];
-    const auto chosen_planner = use_free_planner
-                                  ? std::static_pointer_cast<mtc::solvers::PlannerInterface>(free_planner)
-                                  : std::static_pointer_cast<mtc::solvers::PlannerInterface>(cartesian_planner);
-    const std::string marker_ns = use_free_planner ? "mtc_waypoint_initial" : "mtc_waypoint_path";
-
-    return createPointSearchStage(
-      point_index,
-      monitored_stage,
-      point,
-      frame_id,
-      orientation_candidates,
-      chosen_planner,
-      marker_ns);
-  }
 
   // 这个方法负责真正组装整棵 MTC 任务树。
   // 任务结构非常直接：
@@ -516,27 +309,53 @@ private:
     task.enableIntrospection(true);
 
     auto current_state = std::make_unique<mtc::stages::CurrentState>("current_state");
-    mtc::Stage* previous_stage = current_state.get();
     task.add(std::move(current_state));
 
     const auto cartesian_planner = createCartesianPlanner();
-    // 第一个点用自由规划器，不要求直线运动，只要能到达即可。
     const auto free_planner = createFreePlanner();
+    const auto roll_samples = buildCenteredRollSamples(std::max(1, num_roll_samples_));
 
-    for (std::size_t point_index = 0; point_index < points.size(); ++point_index) {
-      const bool use_free = (point_index == 0);
-      auto point_stage = createPointSearchContainer(
-        point_index,
-        points,
-        frame_id,
-        previous_stage,
-        cartesian_planner,
-        free_planner,
-        use_free);
-      previous_stage = point_stage.get();
-      task.add(std::move(point_stage));
+    // 顶层 Alternatives：每个子容器对应一种 roll 角。
+    // 分支数 = num_roll_samples，不随 waypoint 数量指数增长。
+    // 每个分支是串联 MoveTo 链：第一段自由规划，后续段 CartesianPath 直线连接。
+    // CartesianPath 从上一步关节状态出发做增量 IK，不产生跨点 Connect 组合爆炸。
+    auto roll_alternatives = std::make_unique<mtc::Alternatives>("roll_alternatives");
+    for (std::size_t roll_idx = 0; roll_idx < roll_samples.size(); ++roll_idx) {
+      const double roll = roll_samples[roll_idx];
+      tf2::Quaternion local_roll;
+      local_roll.setRPY(roll, 0.0, 0.0);
+      local_roll.normalize();
+
+      auto branch = std::make_unique<mtc::SerialContainer>(
+        "roll_" + std::to_string(roll_idx));
+
+      for (std::size_t pt_idx = 0; pt_idx < points.size(); ++pt_idx) {
+        const auto [from, to] = referenceSegmentForPoint(pt_idx, points);
+        const tf2::Quaternion base_q = buildBaseOrientation(from, to);
+        tf2::Quaternion candidate = base_q * local_roll * tool_offset_;
+        candidate.normalize();
+
+        geometry_msgs::msg::PoseStamped target;
+        target.header.frame_id = frame_id;
+        target.pose.position = points[pt_idx];
+        target.pose.orientation = toQuaternionMsg(candidate);
+
+        auto move_stage = std::make_unique<mtc::stages::MoveTo>(
+          "point_" + std::to_string(pt_idx),
+          (pt_idx == 0)
+            ? std::static_pointer_cast<mtc::solvers::PlannerInterface>(free_planner)
+            : std::static_pointer_cast<mtc::solvers::PlannerInterface>(cartesian_planner));
+        move_stage->setGroup(planning_group_);
+        move_stage->setIKFrame(end_effector_link_);
+        move_stage->setTimeout(stage_timeout_seconds_);
+        move_stage->setGoal(target);
+        branch->add(std::move(move_stage));
+      }
+
+      roll_alternatives->add(std::move(branch));
     }
 
+    task.add(std::move(roll_alternatives));
     return task;
   }
 
