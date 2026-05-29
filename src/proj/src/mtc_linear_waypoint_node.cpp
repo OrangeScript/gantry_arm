@@ -362,10 +362,12 @@ private:
   std::unique_ptr<mtc::stages::ComputeIK> createLocalReseedIkStage(
     std::size_t point_index,
     std::size_t candidate_index,
+    mtc::Stage* monitored_stage,
     const geometry_msgs::msg::PoseStamped& reseed_pose) const
   {
     auto generator = std::make_unique<mtc::stages::GeneratePose>(
       "local_reseed_pose_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index));
+    generator->setMonitoredStage(monitored_stage);
     generator->setPose(reseed_pose);
 
     auto ik_stage = std::make_unique<mtc::stages::ComputeIK>(
@@ -379,6 +381,43 @@ private:
     ik_stage->properties().configureInitFrom(mtc::Stage::INTERFACE, { "target_pose" });
     ik_stage->properties().set("marker_ns", std::string("mtc_waypoint_local_reseed"));
     return ik_stage;
+  }
+
+  std::unique_ptr<mtc::SerialContainer> createInitialReachStage(
+    std::size_t point_index,
+    std::size_t candidate_index,
+    mtc::Stage* monitored_stage,
+    const geometry_msgs::msg::PoseStamped& target_pose,
+    const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner) const
+  {
+    auto sequence = std::make_unique<mtc::SerialContainer>(
+      "free_to_point_via_ik_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index));
+
+    auto connect_stage = std::make_unique<mtc::stages::Connect>(
+      "free_to_point_connect_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
+      mtc::stages::Connect::GroupPlannerVector{ { planning_group_, free_planner } });
+    connect_stage->setTimeout(stage_timeout_seconds_);
+    connect_stage->properties().set("marker_ns", std::string("mtc_waypoint_path"));
+    sequence->add(std::move(connect_stage));
+
+    auto ik_stage = std::make_unique<mtc::stages::ComputeIK>(
+      "free_to_point_ik_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
+      std::make_unique<mtc::stages::GeneratePose>(
+        "free_to_point_pose_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index)));
+    auto* generator = static_cast<mtc::stages::GeneratePose*>(ik_stage->wrapped());
+    generator->setMonitoredStage(monitored_stage);
+    generator->setPose(target_pose);
+
+    ik_stage->setGroup(planning_group_);
+    ik_stage->setIKFrame(end_effector_link_);
+    ik_stage->setTimeout(stage_timeout_seconds_);
+    ik_stage->setMaxIKSolutions(static_cast<std::uint32_t>(std::max(2, local_reseed_max_ik_solutions_)));
+    ik_stage->setMinSolutionDistance(local_reseed_min_solution_distance_);
+    ik_stage->properties().configureInitFrom(mtc::Stage::INTERFACE, { "target_pose" });
+    ik_stage->properties().set("marker_ns", std::string("mtc_waypoint_path"));
+    sequence->add(std::move(ik_stage));
+
+    return sequence;
   }
 
   std::unique_ptr<mtc::SerialContainer> createLocalReseedThenMoveStage(
@@ -398,11 +437,12 @@ private:
     auto connect_stage = std::make_unique<mtc::stages::Connect>(
       "local_reseed_connect_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
       mtc::stages::Connect::GroupPlannerVector{ { planning_group_, free_planner } });
+    mtc::Stage* connect_stage_ptr = connect_stage.get();
     connect_stage->setTimeout(stage_timeout_seconds_);
     connect_stage->properties().set("marker_ns", std::string("mtc_waypoint_local_reseed"));
     sequence->add(std::move(connect_stage));
 
-    sequence->add(createLocalReseedIkStage(point_index, candidate_index, reseed_pose));
+    sequence->add(createLocalReseedIkStage(point_index, candidate_index, connect_stage_ptr, reseed_pose));
     sequence->add(createMoveToPoseStage(
       "linear_after_local_reseed_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
       target_pose,
@@ -412,18 +452,21 @@ private:
     return sequence;
   }
 
-  // 每个点使用 Fallbacks 顺序尝试候选，更接近“先找一条能通的解”的深度优先行为。
-  // 对非首点，会先尝试直接直线到达；失败后，再尝试“当前点原地换一个 IK 解后继续直线前进”。
-  std::unique_ptr<mtc::Fallbacks> createPointFallbackStage(
+  // 这里不能用 Fallbacks 包裹 MoveTo 这类 propagator 阶段。
+  // 原因是 MTC 的 Fallbacks 对 propagator 的“失败解”也会记成当前 job 已有解，
+  // 从而不再继续尝试后续候选，导致首个失败候选直接卡死整个点。
+  // 因此这里回到 Alternatives，让所有候选都能被真正枚举。
+  std::unique_ptr<mtc::Alternatives> createPointAlternativesStage(
     std::size_t point_index,
     const std::vector<geometry_msgs::msg::Point>& points,
     const std::string& frame_id,
+    mtc::Stage* initial_monitor_stage,
     const std::shared_ptr<mtc::solvers::CartesianPath>& cartesian_planner,
     const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner,
     bool use_free_planner) const
   {
-    auto fallbacks = std::make_unique<mtc::Fallbacks>(
-      "point_" + std::to_string(point_index) + "_fallbacks");
+    auto alternatives = std::make_unique<mtc::Alternatives>(
+      "point_" + std::to_string(point_index) + "_alternatives");
 
     const auto orientation_candidates = sampleOrientationCandidates(point_index, points);
     const auto& point = points[point_index];
@@ -435,22 +478,23 @@ private:
       target_pose.pose.orientation = orientation_candidates[candidate_index];
 
       if (use_free_planner) {
-        fallbacks->add(createMoveToPoseStage(
-          "free_to_point_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
+        alternatives->add(createInitialReachStage(
+          point_index,
+          candidate_index,
+          initial_monitor_stage,
           target_pose,
-          std::static_pointer_cast<mtc::solvers::PlannerInterface>(free_planner),
-          "mtc_waypoint_path"));
+          free_planner));
         continue;
       }
 
-      fallbacks->add(createMoveToPoseStage(
+      alternatives->add(createMoveToPoseStage(
         "linear_to_point_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
         target_pose,
         std::static_pointer_cast<mtc::solvers::PlannerInterface>(cartesian_planner),
         "mtc_waypoint_path"));
 
       if (enable_local_reseed_ && point_index > 0) {
-        fallbacks->add(createLocalReseedThenMoveStage(
+        alternatives->add(createLocalReseedThenMoveStage(
           point_index,
           candidate_index,
           points[point_index - 1],
@@ -460,14 +504,14 @@ private:
       }
     }
 
-    return fallbacks;
+    return alternatives;
   }
 
   // 这个方法负责真正组装整棵 MTC 任务树。
   // 任务结构非常直接：
   // 1. CurrentState 作为起点；
-  // 2. 每个路径点对应一个 Fallbacks 容器；
-  // 3. 每个 Fallbacks 容器按顺序尝试姿态候选，并在失败时优先做当前点局部重播种。
+  // 2. 每个路径点对应一个 Alternatives 容器；
+  // 3. 每个 Alternatives 容器里包含“直接到点”和“局部重播种后到点”的候选分支。
   // 这样一来，只有当每个点都至少有一个姿态候选可与前后阶段连成完整路径时，
   // 整个任务才会成功产生解。
   Task createTask(const std::vector<geometry_msgs::msg::Point>& points, const std::string& frame_id) const
@@ -482,6 +526,7 @@ private:
     task.enableIntrospection(true);
 
     auto current_state = std::make_unique<mtc::stages::CurrentState>("current_state");
+    mtc::Stage* current_state_ptr = current_state.get();
     task.add(std::move(current_state));
 
     const auto cartesian_planner = createCartesianPlanner();
@@ -490,7 +535,14 @@ private:
 
     for (std::size_t point_index = 0; point_index < points.size(); ++point_index) {
       const bool use_free = (point_index == 0);
-      task.add(createPointFallbackStage(point_index, points, frame_id, cartesian_planner, free_planner, use_free));
+      task.add(createPointAlternativesStage(
+        point_index,
+        points,
+        frame_id,
+        current_state_ptr,
+        cartesian_planner,
+        free_planner,
+        use_free));
     }
 
     return task;
