@@ -15,9 +15,12 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/quaternion.hpp>
 #include <moveit/task_constructor/container.h>
+#include <moveit/task_constructor/stages/compute_ik.h>
+#include <moveit/task_constructor/stages/connect.h>
 #include <moveit/task_constructor/solvers/cartesian_path.h>
 #include <moveit/task_constructor/solvers/pipeline_planner.h>
 #include <moveit/task_constructor/stages/current_state.h>
+#include <moveit/task_constructor/stages/generate_pose.h>
 #include <moveit/task_constructor/stages/move_to.h>
 #include <moveit/task_constructor/task.h>
 #include <rclcpp/rclcpp.hpp>
@@ -151,10 +154,12 @@ public:
     num_roll_samples_ = getOrDeclareParameter<int>("num_roll_samples", 16);
     num_pitch_samples_ = getOrDeclareParameter<int>("num_pitch_samples", 3);
     pitch_range_degrees_ = getOrDeclareParameter<double>("pitch_range_degrees", 15.0);
-    max_solutions_ = getOrDeclareParameter<int>("max_solutions", 64);
+    max_solutions_ = getOrDeclareParameter<int>("max_solutions", 1);
     stage_timeout_seconds_ = getOrDeclareParameter<double>("stage_timeout_seconds", 10.0);
-    relocation_interval_ = getOrDeclareParameter<int>("relocation_interval", 0);
-    relocation_named_target_ = getOrDeclareParameter<std::string>("relocation_named_target", "ready");
+    enable_local_reseed_ = getOrDeclareParameter<bool>("enable_local_reseed", true);
+    local_reseed_max_ik_solutions_ = getOrDeclareParameter<int>("local_reseed_max_ik_solutions", 4);
+    local_reseed_min_solution_distance_ =
+      getOrDeclareParameter<double>("local_reseed_min_solution_distance", 0.1);
 
     // 这几项参数控制直线规划器的离散精度与接受阈值。
     cartesian_step_ = getOrDeclareParameter<double>("cartesian_step", 0.005);
@@ -192,12 +197,12 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "MTC 节点已启动：监听 %s，规划组=%s，末端链路=%s，重定位间隔=%d，重定位目标=%s。",
+      "MTC 节点已启动：监听 %s，规划组=%s，末端链路=%s，本地点重播种=%s，局部 IK 解上限=%d。",
       target_topic_.c_str(),
       planning_group_.c_str(),
       end_effector_link_.c_str(),
-      relocation_interval_,
-      relocation_named_target_.c_str());
+      enable_local_reseed_ ? "开启" : "关闭",
+      local_reseed_max_ik_solutions_);
   }
 
 private:
@@ -339,32 +344,77 @@ private:
     return planner;
   }
 
-  // 当长路径逐步把机器人推向坏构型时，插入一个命名姿态重定位阶段，
-  // 给 OMPL 一次重新整理冗余自由度的机会，再继续回到后续工艺点。
-  std::unique_ptr<mtc::stages::MoveTo> createRelocationStage(
-    std::size_t point_index,
-    const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner) const
+  std::unique_ptr<mtc::stages::MoveTo> createMoveToPoseStage(
+    const std::string& name,
+    const geometry_msgs::msg::PoseStamped& target_pose,
+    const std::shared_ptr<mtc::solvers::PlannerInterface>& planner,
+    const std::string& marker_ns) const
   {
-    auto move_stage = std::make_unique<mtc::stages::MoveTo>(
-      "relocate_before_point_" + std::to_string(point_index), free_planner);
-
+    auto move_stage = std::make_unique<mtc::stages::MoveTo>(name, planner);
     move_stage->setGroup(planning_group_);
-    move_stage->setGoal(relocation_named_target_);
+    move_stage->setIKFrame(end_effector_link_);
+    move_stage->setGoal(target_pose);
     move_stage->setTimeout(stage_timeout_seconds_);
-    move_stage->properties().set("marker_ns", "mtc_waypoint_relocation");
+    move_stage->properties().set("marker_ns", marker_ns);
     return move_stage;
   }
 
-  bool shouldInsertRelocationBeforePoint(std::size_t point_index) const
+  std::unique_ptr<mtc::stages::ComputeIK> createLocalReseedIkStage(
+    std::size_t point_index,
+    std::size_t candidate_index,
+    const geometry_msgs::msg::PoseStamped& reseed_pose) const
   {
-    return relocation_interval_ > 0 && point_index > 0 && point_index % static_cast<std::size_t>(relocation_interval_) == 0;
+    auto generator = std::make_unique<mtc::stages::GeneratePose>(
+      "local_reseed_pose_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index));
+    generator->setPose(reseed_pose);
+
+    auto ik_stage = std::make_unique<mtc::stages::ComputeIK>(
+      "local_reseed_ik_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
+      std::move(generator));
+    ik_stage->setGroup(planning_group_);
+    ik_stage->setIKFrame(end_effector_link_);
+    ik_stage->setTimeout(stage_timeout_seconds_);
+    ik_stage->setMaxIKSolutions(static_cast<std::uint32_t>(std::max(2, local_reseed_max_ik_solutions_)));
+    ik_stage->setMinSolutionDistance(local_reseed_min_solution_distance_);
+    ik_stage->properties().configureInitFrom(mtc::Stage::INTERFACE, { "target_pose" });
+    ik_stage->properties().set("marker_ns", std::string("mtc_waypoint_local_reseed"));
+    return ik_stage;
   }
 
-  // 把一个“目标点 + 若干姿态候选”打包成一个 Alternatives 容器。
-  // use_free_planner=true 时使用 PipelinePlanner（自由空间），否则使用 CartesianPath（直线）。
-  // 第一个点设置 use_free_planner=true，其余点保持直线约束。
-  // 由于它们都在同一个 Alternatives 里，所以 MTC 会自动保留可行候选、丢掉不可行候选。
-  std::unique_ptr<mtc::Alternatives> createPointAlternativesStage(
+  std::unique_ptr<mtc::SerialContainer> createLocalReseedThenMoveStage(
+    std::size_t point_index,
+    std::size_t candidate_index,
+    const geometry_msgs::msg::Point& current_point,
+    const geometry_msgs::msg::PoseStamped& target_pose,
+    const std::shared_ptr<mtc::solvers::CartesianPath>& cartesian_planner,
+    const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner) const
+  {
+    auto sequence = std::make_unique<mtc::SerialContainer>(
+      "local_reseed_then_linear_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index));
+
+    geometry_msgs::msg::PoseStamped reseed_pose = target_pose;
+    reseed_pose.pose.position = current_point;
+
+    auto connect_stage = std::make_unique<mtc::stages::Connect>(
+      "local_reseed_connect_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
+      mtc::stages::Connect::GroupPlannerVector{ { planning_group_, free_planner } });
+    connect_stage->setTimeout(stage_timeout_seconds_);
+    connect_stage->properties().set("marker_ns", std::string("mtc_waypoint_local_reseed"));
+    sequence->add(std::move(connect_stage));
+
+    sequence->add(createLocalReseedIkStage(point_index, candidate_index, reseed_pose));
+    sequence->add(createMoveToPoseStage(
+      "linear_after_local_reseed_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
+      target_pose,
+      std::static_pointer_cast<mtc::solvers::PlannerInterface>(cartesian_planner),
+      "mtc_waypoint_path"));
+
+    return sequence;
+  }
+
+  // 每个点使用 Fallbacks 顺序尝试候选，更接近“先找一条能通的解”的深度优先行为。
+  // 对非首点，会先尝试直接直线到达；失败后，再尝试“当前点原地换一个 IK 解后继续直线前进”。
+  std::unique_ptr<mtc::Fallbacks> createPointFallbackStage(
     std::size_t point_index,
     const std::vector<geometry_msgs::msg::Point>& points,
     const std::string& frame_id,
@@ -372,13 +422,11 @@ private:
     const std::shared_ptr<mtc::solvers::PipelinePlanner>& free_planner,
     bool use_free_planner) const
   {
-    auto alternatives = std::make_unique<mtc::Alternatives>(
-      "point_" + std::to_string(point_index) + "_alternatives");
+    auto fallbacks = std::make_unique<mtc::Fallbacks>(
+      "point_" + std::to_string(point_index) + "_fallbacks");
 
     const auto orientation_candidates = sampleOrientationCandidates(point_index, points);
     const auto& point = points[point_index];
-
-    const std::string stage_prefix = use_free_planner ? "free_to_point_" : "linear_to_point_";
 
     for (std::size_t candidate_index = 0; candidate_index < orientation_candidates.size(); ++candidate_index) {
       geometry_msgs::msg::PoseStamped target_pose;
@@ -386,32 +434,40 @@ private:
       target_pose.pose.position = point;
       target_pose.pose.orientation = orientation_candidates[candidate_index];
 
-      std::shared_ptr<mtc::solvers::PlannerInterface> chosen_planner =
-        use_free_planner
-          ? std::static_pointer_cast<mtc::solvers::PlannerInterface>(free_planner)
-          : std::static_pointer_cast<mtc::solvers::PlannerInterface>(cartesian_planner);
+      if (use_free_planner) {
+        fallbacks->add(createMoveToPoseStage(
+          "free_to_point_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
+          target_pose,
+          std::static_pointer_cast<mtc::solvers::PlannerInterface>(free_planner),
+          "mtc_waypoint_path"));
+        continue;
+      }
 
-      auto move_stage = std::make_unique<mtc::stages::MoveTo>(
-        stage_prefix + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
-        chosen_planner);
+      fallbacks->add(createMoveToPoseStage(
+        "linear_to_point_" + std::to_string(point_index) + "_candidate_" + std::to_string(candidate_index),
+        target_pose,
+        std::static_pointer_cast<mtc::solvers::PlannerInterface>(cartesian_planner),
+        "mtc_waypoint_path"));
 
-      move_stage->setGroup(planning_group_);
-      move_stage->setIKFrame(end_effector_link_);
-      move_stage->setGoal(target_pose);
-      move_stage->setTimeout(stage_timeout_seconds_);
-      move_stage->properties().set("marker_ns", "mtc_waypoint_path");
-
-      alternatives->add(std::move(move_stage));
+      if (enable_local_reseed_ && point_index > 0) {
+        fallbacks->add(createLocalReseedThenMoveStage(
+          point_index,
+          candidate_index,
+          points[point_index - 1],
+          target_pose,
+          cartesian_planner,
+          free_planner));
+      }
     }
 
-    return alternatives;
+    return fallbacks;
   }
 
   // 这个方法负责真正组装整棵 MTC 任务树。
   // 任务结构非常直接：
   // 1. CurrentState 作为起点；
-  // 2. 每个路径点对应一个 Alternatives 容器；
-  // 3. 每个 Alternatives 容器里放多个“直线到该点”的姿态候选阶段。
+  // 2. 每个路径点对应一个 Fallbacks 容器；
+  // 3. 每个 Fallbacks 容器按顺序尝试姿态候选，并在失败时优先做当前点局部重播种。
   // 这样一来，只有当每个点都至少有一个姿态候选可与前后阶段连成完整路径时，
   // 整个任务才会成功产生解。
   Task createTask(const std::vector<geometry_msgs::msg::Point>& points, const std::string& frame_id) const
@@ -433,13 +489,8 @@ private:
     const auto free_planner = createFreePlanner();
 
     for (std::size_t point_index = 0; point_index < points.size(); ++point_index) {
-      const bool insert_relocation = shouldInsertRelocationBeforePoint(point_index);
-      if (insert_relocation) {
-        task.add(createRelocationStage(point_index, free_planner));
-      }
-
-      const bool use_free = (point_index == 0) || insert_relocation;
-      task.add(createPointAlternativesStage(point_index, points, frame_id, cartesian_planner, free_planner, use_free));
+      const bool use_free = (point_index == 0);
+      task.add(createPointFallbackStage(point_index, points, frame_id, cartesian_planner, free_planner, use_free));
     }
 
     return task;
@@ -540,8 +591,9 @@ private:
   double pitch_range_degrees_;
   int max_solutions_;
   double stage_timeout_seconds_;
-  int relocation_interval_;
-  std::string relocation_named_target_;
+  bool enable_local_reseed_;
+  int local_reseed_max_ik_solutions_;
+  double local_reseed_min_solution_distance_;
   double cartesian_step_;
   double cartesian_min_fraction_;
   double max_velocity_scale_;
