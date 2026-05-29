@@ -176,6 +176,10 @@ public:
     approach_roll_samples_ = getOrDeclareParameter<int>("approach_roll_samples", 8);
     approach_beam_width_ = getOrDeclareParameter<int>("approach_beam_width", 3);
     approach_nullspace_samples_ = getOrDeclareParameter<int>("approach_nullspace_samples", 4);
+    corner_roll_samples_ = getOrDeclareParameter<int>("corner_roll_samples", 8);
+    corner_orientation_steps_ = getOrDeclareParameter<int>("corner_orientation_steps", 4);
+    corner_nullspace_samples_per_step_ = getOrDeclareParameter<int>("corner_nullspace_samples_per_step", 3);
+    corner_beam_width_ = getOrDeclareParameter<int>("corner_beam_width", 4);
     nullspace_samples_per_step_ = getOrDeclareParameter<int>("nullspace_samples_per_step", 6);
     nullspace_samples_at_start_ = getOrDeclareParameter<int>("nullspace_samples_at_start", 32);
     local_reseed_distance_ = getOrDeclareParameter<double>("local_reseed_distance", 0.18);
@@ -186,6 +190,7 @@ public:
     transition_planning_time_ = getOrDeclareParameter<double>("transition_planning_time", 2.0);
     max_free_plan_candidates_ = getOrDeclareParameter<int>("max_free_plan_candidates", 96);
     max_joint_step_ = getOrDeclareParameter<double>("max_joint_step", 0.75);
+    max_corner_joint_step_ = getOrDeclareParameter<double>("max_corner_joint_step", 1.20);
     min_solution_distance_ = getOrDeclareParameter<double>("min_solution_distance", 0.03);
     weld_point_duration_ = getOrDeclareParameter<double>("weld_point_duration", 0.05);
 
@@ -198,6 +203,8 @@ public:
     orientation_goal_tolerance_ = getOrDeclareParameter<double>("orientation_goal_tolerance", 0.08);
     tf_timeout_seconds_ = getOrDeclareParameter<double>("tf_timeout_seconds", 0.25);
     enable_fast_pose_approach_ = getOrDeclareParameter<bool>("enable_fast_pose_approach", true);
+    enable_in_place_corner_transition_ =
+      getOrDeclareParameter<bool>("enable_in_place_corner_transition", true);
 
     orientation_reference_axis_ = getOrDeclareParameter<std::vector<double>>(
       "orientation_reference_axis", std::vector<double>{ 0.0, 0.0, -1.0 });
@@ -607,15 +614,37 @@ private:
       }
 
       if (segment_index > 0 && !segmentsNearlyCollinear(output.points, segment_index - 1, segment_index)) {
-        beam = planCornerTransition(
-          move_group,
-          beam,
-          joint_model_group,
-          output.points,
-          segment_index,
-          goal.velocity_scale,
-          goal.acceleration_scale,
-          output.message);
+        std::vector<BeamState> corner_beam;
+        if (enable_in_place_corner_transition_) {
+          corner_beam = planInPlaceCornerTransition(
+            beam,
+            joint_model_group,
+            output.points,
+            segment_index,
+            goal.velocity_scale,
+            goal.acceleration_scale,
+            output.message);
+        }
+
+        if (corner_beam.empty()) {
+          RCLCPP_WARN(
+            get_logger(),
+            "In-place corner transition failed at segment %zu, trying free-space fallback: %s",
+            segment_index,
+            output.message.c_str());
+          beam = planCornerTransition(
+            move_group,
+            beam,
+            joint_model_group,
+            output.points,
+            segment_index,
+            goal.velocity_scale,
+            goal.acceleration_scale,
+            output.message);
+        } else {
+          beam = std::move(corner_beam);
+        }
+
         if (beam.empty()) {
           output.failed_stage = "corner_transition";
           output.completed_segments = segment_index;
@@ -811,6 +840,177 @@ private:
       beam_state.roll = candidates[index].roll;
       beam.push_back(std::move(beam_state));
     }
+  }
+
+  std::vector<BeamState> planInPlaceCornerTransition(
+    const std::vector<BeamState>& input_beam,
+    const moveit::core::JointModelGroup* joint_model_group,
+    const std::vector<TaskPoint>& points,
+    std::size_t segment_index,
+    double velocity_scale,
+    double acceleration_scale,
+    std::string& failure_message)
+  {
+    if (input_beam.empty() || segment_index + 1 >= points.size()) {
+      failure_message = "Corner transition has no input beam or no next segment.";
+      return {};
+    }
+
+    const auto& corner_point = points[segment_index].position;
+    const auto& next_point = points[segment_index + 1].position;
+    const int step_count = std::max(1, corner_orientation_steps_);
+    const std::size_t keep_width =
+      static_cast<std::size_t>(std::max(1, std::min(corner_beam_width_, beam_width_)));
+    const auto roll_samples = buildCenteredRollSamples(std::max(1, corner_roll_samples_));
+
+    planning_scene_monitor::LockedPlanningSceneRO scene(planning_scene_monitor_);
+    if (!scene) {
+      failure_message = "Failed to read planning scene while planning in-place corner transition.";
+      return {};
+    }
+
+    auto validity_callback =
+      [&](moveit::core::RobotState* state, const moveit::core::JointModelGroup* group, const double* solution) {
+        moveit::core::RobotState state_copy(*state);
+        state_copy.setJointGroupPositions(group, solution);
+        state_copy.update();
+        return state_copy.satisfiesBounds(group) &&
+               !scene->isStateColliding(state_copy, planning_group_, false);
+      };
+
+    std::vector<WeldPathCandidate> final_candidates;
+    for (std::size_t source_index = 0; source_index < input_beam.size(); ++source_index) {
+      const auto& source = input_beam[source_index];
+      const auto start_pose = currentEndEffectorPose(source.state);
+      tf2::Quaternion start_orientation = toTfQuaternion(start_pose.orientation);
+      start_orientation.normalize();
+
+      for (double target_roll : roll_samples) {
+        const auto target_pose = makeTargetPose(corner_point, next_point, corner_point, target_roll);
+        tf2::Quaternion target_orientation = toTfQuaternion(target_pose.orientation);
+        target_orientation.normalize();
+
+        std::vector<WeldPathCandidate> active;
+        WeldPathCandidate initial(source.state);
+        initial.source_index = source_index;
+        initial.roll = target_roll;
+        initial.states.push_back(source.state);
+        active.push_back(std::move(initial));
+
+        bool roll_failed = false;
+        for (int step = 1; step <= step_count; ++step) {
+          const double ratio = static_cast<double>(step) / static_cast<double>(step_count);
+          tf2::Quaternion step_orientation = start_orientation.slerp(target_orientation, ratio);
+          step_orientation.normalize();
+
+          geometry_msgs::msg::Pose step_pose;
+          step_pose.position = corner_point;
+          step_pose.orientation = toQuaternionMsg(step_orientation);
+
+          std::vector<WeldPathCandidate> next_candidates;
+          for (const auto& parent : active) {
+            for (int attempt = 0; attempt <= std::max(0, corner_nullspace_samples_per_step_); ++attempt) {
+              moveit::core::RobotState seed_state(parent.state);
+              if (attempt > 0) {
+                seed_state.setToRandomPositionsNearBy(joint_model_group, parent.state, local_reseed_distance_);
+              }
+
+              moveit::core::RobotState candidate_state(seed_state);
+              const bool found_ik = candidate_state.setFromIK(
+                joint_model_group,
+                step_pose,
+                end_effector_link_,
+                ik_timeout_seconds_,
+                validity_callback);
+              if (!found_ik) {
+                continue;
+              }
+
+              candidate_state.update();
+              if (!candidate_state.satisfiesBounds(joint_model_group) ||
+                  scene->isStateColliding(candidate_state, planning_group_, false)) {
+                continue;
+              }
+
+              const double joint_step = groupJointDistance(parent.state, candidate_state, joint_model_group);
+              if (max_corner_joint_step_ > 0.0 && joint_step > max_corner_joint_step_) {
+                continue;
+              }
+
+              if (!isDistinct(candidate_state, next_candidates, joint_model_group, min_solution_distance_)) {
+                continue;
+              }
+
+              WeldPathCandidate next(candidate_state);
+              next.source_index = source_index;
+              next.roll = target_roll;
+              next.states = parent.states;
+              next.states.push_back(candidate_state);
+              next.incremental_cost =
+                parent.incremental_cost + scoreStep(parent.state, candidate_state, joint_model_group);
+              next_candidates.push_back(std::move(next));
+            }
+          }
+
+          if (next_candidates.empty()) {
+            roll_failed = true;
+            break;
+          }
+
+          std::sort(next_candidates.begin(), next_candidates.end(), [&](const WeldPathCandidate& lhs,
+                                                                        const WeldPathCandidate& rhs) {
+            const double lhs_score = input_beam[lhs.source_index].cost + lhs.incremental_cost +
+                                     roll_distance_weight_ * angularDistance(lhs.roll, source.roll);
+            const double rhs_score = input_beam[rhs.source_index].cost + rhs.incremental_cost +
+                                     roll_distance_weight_ * angularDistance(rhs.roll, source.roll);
+            return lhs_score < rhs_score;
+          });
+          if (next_candidates.size() > keep_width) {
+            next_candidates.erase(next_candidates.begin() + static_cast<std::ptrdiff_t>(keep_width),
+                                  next_candidates.end());
+          }
+          active = std::move(next_candidates);
+        }
+
+        if (!roll_failed) {
+          for (auto& candidate : active) {
+            candidate.incremental_cost += roll_distance_weight_ * angularDistance(target_roll, source.roll);
+            final_candidates.push_back(std::move(candidate));
+          }
+        }
+      }
+    }
+
+    if (final_candidates.empty()) {
+      failure_message = "In-place corner transition found no fixed-TCP orientation/nullspace bridge.";
+      return {};
+    }
+
+    std::sort(final_candidates.begin(), final_candidates.end(), [&](const WeldPathCandidate& lhs,
+                                                                    const WeldPathCandidate& rhs) {
+      return input_beam[lhs.source_index].cost + lhs.incremental_cost <
+             input_beam[rhs.source_index].cost + rhs.incremental_cost;
+    });
+    if (final_candidates.size() > keep_width) {
+      final_candidates.erase(final_candidates.begin() + static_cast<std::ptrdiff_t>(keep_width),
+                             final_candidates.end());
+    }
+
+    const auto robot_model = input_beam.front().state.getRobotModel();
+    std::vector<BeamState> output_beam;
+    output_beam.reserve(final_candidates.size());
+    for (const auto& candidate : final_candidates) {
+      const auto& source = input_beam[candidate.source_index];
+      BeamState output_state(candidate.state);
+      output_state.trajectories = source.trajectories;
+      output_state.trajectories.push_back(
+        makeTrajectoryFromStates(candidate.states, robot_model, velocity_scale, acceleration_scale));
+      output_state.cost = source.cost + candidate.incremental_cost;
+      output_state.roll = candidate.roll;
+      output_beam.push_back(std::move(output_state));
+    }
+
+    return output_beam;
   }
 
   std::vector<BeamState> planCornerTransition(
@@ -1595,6 +1795,10 @@ private:
   int approach_roll_samples_;
   int approach_beam_width_;
   int approach_nullspace_samples_;
+  int corner_roll_samples_;
+  int corner_orientation_steps_;
+  int corner_nullspace_samples_per_step_;
+  int corner_beam_width_;
   int nullspace_samples_per_step_;
   int nullspace_samples_at_start_;
   double local_reseed_distance_;
@@ -1605,6 +1809,7 @@ private:
   double transition_planning_time_;
   int max_free_plan_candidates_;
   double max_joint_step_;
+  double max_corner_joint_step_;
   double min_solution_distance_;
   double weld_point_duration_;
 
@@ -1617,6 +1822,7 @@ private:
   double orientation_goal_tolerance_;
   double tf_timeout_seconds_;
   bool enable_fast_pose_approach_;
+  bool enable_in_place_corner_transition_;
 
   std::vector<double> orientation_reference_axis_;
   std::vector<double> tool_rpy_offset_;
