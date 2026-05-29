@@ -10,11 +10,14 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
 
   <depend>moveit_ros_planning_interface</depend>
+  <depend>moveit_core</depend>
   <depend>rclcpp</depend>
+  <depend>rclcpp_action</depend>
   <depend>moveit_msgs</depend>
   <depend>moveit_visual_tools</depend>
   <depend>moveit_task_constructor_core</depend>
   <depend>geometry_msgs</depend>
+  <depend>proj_interfaces</depend>
   <depend>sensor_msgs</depend>
   <depend>tf2</depend>
   <depend>tf2_ros</depend>

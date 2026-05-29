@@ -1,10 +1,6 @@
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <cstdint>
 #include <cmath>
-#include <Eigen/Geometry>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -20,9 +16,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/quaternion.hpp>
 #include <moveit/move_group_interface/move_group_interface.hpp>
-#include <moveit/robot_trajectory/robot_trajectory.hpp>
 #include <moveit/robot_state/conversions.hpp>
-#include <moveit/trajectory_processing/time_optimal_trajectory_generation.hpp>
 #include <moveit/task_constructor/container.h>
 #include <moveit/task_constructor/stages/current_state.h>
 #include <moveit/task_constructor/stages/fixed_state.h>
@@ -49,7 +43,6 @@ namespace
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kTinyValue = 1e-6;
 constexpr double kDuplicatePointDistance = 1e-4;
-constexpr double kMergeBoundaryJointTolerance = 5e-3;
 
 geometry_msgs::msg::Quaternion toQuaternionMsg(const tf2::Quaternion& quaternion)
 {
@@ -107,28 +100,6 @@ std::vector<double> buildCenteredRollSamples(int roll_count)
   return values;
 }
 
-std::vector<double> buildCenteredLinearSamples(double max_abs_value, int sample_count)
-{
-  std::vector<double> values;
-  values.reserve(static_cast<std::size_t>(std::max(1, sample_count)));
-
-  if (sample_count <= 1 || max_abs_value <= 0.0) {
-    values.push_back(0.0);
-    return values;
-  }
-
-  values.push_back(0.0);
-  for (int step_index = 1; static_cast<int>(values.size()) < sample_count; ++step_index) {
-    const double step = max_abs_value * static_cast<double>(step_index) / static_cast<double>(sample_count - 1);
-    values.push_back(step);
-    if (static_cast<int>(values.size()) < sample_count) {
-      values.push_back(-step);
-    }
-  }
-
-  return values;
-}
-
 geometry_msgs::msg::Point makePointMarkerPoint(const geometry_msgs::msg::Point& point)
 {
   geometry_msgs::msg::Point output;
@@ -136,52 +107,6 @@ geometry_msgs::msg::Point makePointMarkerPoint(const geometry_msgs::msg::Point& 
   output.y = point.y;
   output.z = point.z;
   return output;
-}
-
-geometry_msgs::msg::Pose robotStateLinkPose(const moveit::core::RobotState& state, const std::string& link_name)
-{
-  const Eigen::Isometry3d& transform = state.getGlobalLinkTransform(link_name);
-  const Eigen::Vector3d translation = transform.translation();
-  Eigen::Quaterniond orientation(transform.rotation());
-  orientation.normalize();
-
-  geometry_msgs::msg::Pose pose;
-  pose.position.x = translation.x();
-  pose.position.y = translation.y();
-  pose.position.z = translation.z();
-  pose.orientation.x = orientation.x();
-  pose.orientation.y = orientation.y();
-  pose.orientation.z = orientation.z();
-  pose.orientation.w = orientation.w();
-  return pose;
-}
-
-std::int64_t durationToNanoseconds(const builtin_interfaces::msg::Duration& duration)
-{
-  return static_cast<std::int64_t>(duration.sec) * 1000000000LL + static_cast<std::int64_t>(duration.nanosec);
-}
-
-builtin_interfaces::msg::Duration nanosecondsToDuration(std::int64_t nanoseconds)
-{
-  builtin_interfaces::msg::Duration duration;
-  if (nanoseconds < 0) {
-    nanoseconds = 0;
-  }
-
-  duration.sec = static_cast<std::int32_t>(nanoseconds / 1000000000LL);
-  duration.nanosec = static_cast<std::uint32_t>(nanoseconds % 1000000000LL);
-  return duration;
-}
-
-double jointPointL1Distance(const trajectory_msgs::msg::JointTrajectoryPoint& lhs,
-                            const trajectory_msgs::msg::JointTrajectoryPoint& rhs)
-{
-  const std::size_t count = std::min(lhs.positions.size(), rhs.positions.size());
-  double distance = 0.0;
-  for (std::size_t index = 0; index < count; ++index) {
-    distance += std::abs(lhs.positions[index] - rhs.positions[index]);
-  }
-  return distance;
 }
 }  // namespace
 
@@ -207,13 +132,6 @@ public:
     enable_mtc_preview_ = getOrDeclareParameter<bool>("enable_mtc_preview", false);
     local_reseed_attempts_ = getOrDeclareParameter<int>("local_reseed_attempts", 6);
     local_reseed_distance_ = getOrDeclareParameter<double>("local_reseed_distance", 0.25);
-    local_reseed_max_joint_distance_ = getOrDeclareParameter<double>("local_reseed_max_joint_distance", 1.0);
-    local_reseed_min_candidates_ = getOrDeclareParameter<int>("local_reseed_min_candidates", 48);
-    ik_search_timeout_seconds_ = getOrDeclareParameter<double>("ik_search_timeout_seconds", 12.0);
-    ik_single_attempt_timeout_seconds_ = getOrDeclareParameter<double>("ik_single_attempt_timeout_seconds", 0.03);
-    cone_max_angle_deg_ = getOrDeclareParameter<double>("cone_max_angle_deg", 35.0);
-    cone_angle_steps_ = getOrDeclareParameter<int>("cone_angle_steps", 5);
-    cone_azimuth_samples_ = getOrDeclareParameter<int>("cone_azimuth_samples", 16);
     orientation_reference_axis_ = getOrDeclareParameter<std::vector<double>>(
       "orientation_reference_axis", std::vector<double>{0.0, 0.0, -1.0});
     tool_rpy_offset_ = getOrDeclareParameter<std::vector<double>>(
@@ -381,43 +299,23 @@ private:
   }
 
   std::vector<moveit::core::RobotState> buildLocalReseedStates(const moveit::core::RobotState& seed_state,
-                                                               const geometry_msgs::msg::Pose& start_pose,
+                                                               const geometry_msgs::msg::Pose& target_pose,
                                                                const moveit::core::JointModelGroup* joint_model_group) const
   {
     std::vector<moveit::core::RobotState> candidates;
-    candidates.reserve(static_cast<std::size_t>(std::max(0, local_reseed_min_candidates_)) + 1);
+    candidates.reserve(static_cast<std::size_t>(std::max(0, local_reseed_attempts_)) + 1);
     candidates.push_back(seed_state);
 
-    const auto search_start = std::chrono::steady_clock::now();
-    const double search_timeout = std::max(0.1, ik_search_timeout_seconds_);
-    const double single_attempt_timeout = std::max(1e-3, ik_single_attempt_timeout_seconds_);
-    const int legacy_budget = std::max(0, local_reseed_attempts_);
-    const int min_candidates = std::max(1, local_reseed_min_candidates_);
-    const int max_total_attempts = std::max(legacy_budget, min_candidates * 200);
-
-    int attempt = 0;
-    while (attempt < max_total_attempts) {
-      const auto now = std::chrono::steady_clock::now();
-      const double elapsed_seconds = std::chrono::duration<double>(now - search_start).count();
-      if (elapsed_seconds >= search_timeout && static_cast<int>(candidates.size()) >= min_candidates) {
-        break;
-      }
-
+    for (int attempt = 0; attempt < std::max(0, local_reseed_attempts_); ++attempt) {
       moveit::core::RobotState candidate_state(seed_state);
       candidate_state.setToRandomPositionsNearBy(joint_model_group, seed_state, local_reseed_distance_);
 
       const bool found_ik = candidate_state.setFromIK(
         joint_model_group,
-        start_pose,
+        target_pose,
         end_effector_link_,
-        single_attempt_timeout);
+        stage_timeout_seconds_ * 0.25);
       if (!found_ik || !candidate_state.satisfiesBounds(joint_model_group)) {
-        ++attempt;
-        continue;
-      }
-
-      if (groupJointDistance(seed_state, candidate_state, joint_model_group) > local_reseed_max_joint_distance_) {
-        ++attempt;
         continue;
       }
 
@@ -434,98 +332,14 @@ private:
       if (is_distinct) {
         candidates.push_back(std::move(candidate_state));
       }
-
-      ++attempt;
     }
 
     return candidates;
-  }
-
-  std::vector<geometry_msgs::msg::Pose> buildConeOrientationCandidates(const geometry_msgs::msg::Pose& nominal_pose) const
-  {
-    std::vector<geometry_msgs::msg::Pose> candidates;
-    candidates.reserve(
-      1 + static_cast<std::size_t>(std::max(1, cone_angle_steps_) * std::max(1, cone_azimuth_samples_)));
-    candidates.push_back(nominal_pose);
-
-    const int angle_steps = std::max(1, cone_angle_steps_);
-    const int azimuth_samples = std::max(1, cone_azimuth_samples_);
-    const double max_cone_angle = std::max(0.0, cone_max_angle_deg_) * kPi / 180.0;
-    if (max_cone_angle <= 1e-6) {
-      return candidates;
-    }
-
-    tf2::Quaternion base_quaternion(
-      nominal_pose.orientation.x,
-      nominal_pose.orientation.y,
-      nominal_pose.orientation.z,
-      nominal_pose.orientation.w);
-    base_quaternion.normalize();
-
-    const auto tilt_values = buildCenteredLinearSamples(max_cone_angle, angle_steps);
-    const auto azimuth_values = buildCenteredRollSamples(azimuth_samples);
-
-    for (double tilt : tilt_values) {
-      if (std::abs(tilt) < 1e-6) {
-        continue;
-      }
-
-      for (double azimuth : azimuth_values) {
-        tf2::Quaternion tilt_direction;
-        tilt_direction.setRPY(0.0, 0.0, azimuth);
-        tilt_direction.normalize();
-
-        tf2::Quaternion tilt_quaternion;
-        tilt_quaternion.setRPY(0.0, tilt, 0.0);
-        tilt_quaternion.normalize();
-
-        tf2::Quaternion candidate_orientation = base_quaternion * tilt_direction * tilt_quaternion;
-        candidate_orientation.normalize();
-
-        geometry_msgs::msg::Pose candidate_pose = nominal_pose;
-        candidate_pose.orientation = toQuaternionMsg(candidate_orientation);
-        candidates.push_back(std::move(candidate_pose));
-      }
-    }
-
-    return candidates;
-  }
-
-  bool planApproachWithExploration(const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
-                                   const moveit::core::RobotState& start_state,
-                                   const geometry_msgs::msg::Pose& nominal_target_pose,
-                                   mgi::MoveGroupInterface::Plan& selected_plan,
-                                   geometry_msgs::msg::Pose& selected_target_pose,
-                                   std::string& failure_details) const
-  {
-    const auto target_candidates = buildConeOrientationCandidates(nominal_target_pose);
-    moveit::core::MoveItErrorCode best_error = moveit::core::MoveItErrorCode::FAILURE;
-
-    for (std::size_t candidate_index = 0; candidate_index < target_candidates.size(); ++candidate_index) {
-      move_group->setStartState(start_state);
-      move_group->setPoseTarget(target_candidates[candidate_index], end_effector_link_);
-
-      mgi::MoveGroupInterface::Plan candidate_plan;
-      const auto candidate_result = move_group->plan(candidate_plan);
-      if (candidate_result == moveit::core::MoveItErrorCode::SUCCESS) {
-        selected_plan = std::move(candidate_plan);
-        selected_target_pose = target_candidates[candidate_index];
-        return true;
-      }
-
-      best_error = candidate_result;
-    }
-
-    std::ostringstream stream;
-    stream << "approach exploration exhausted all " << target_candidates.size()
-           << " orientation candidates, last_error=" << best_error.val;
-    failure_details = stream.str();
-    return false;
   }
 
   bool tryCartesianSegmentWithReseeds(const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
                                       const moveit::core::RobotState& seed_state,
-                                      const geometry_msgs::msg::Pose& nominal_target_pose,
+                                      const geometry_msgs::msg::Pose& target_pose,
                                       moveit_msgs::msg::RobotTrajectory& winning_trajectory,
                                       moveit::core::RobotState& winning_end_state,
                                       std::string& failure_details) const
@@ -537,71 +351,56 @@ private:
       return false;
     }
 
-    const auto target_candidates = buildConeOrientationCandidates(nominal_target_pose);
+    const auto reseed_states = buildLocalReseedStates(seed_state, target_pose, joint_model_group);
     double best_fraction = -1.0;
     int best_error = moveit_msgs::msg::MoveItErrorCodes::FAILURE;
     std::size_t best_attempt = 0;
-    std::size_t best_orientation = 0;
 
-    const geometry_msgs::msg::Pose segment_start_pose = robotStateLinkPose(seed_state, end_effector_link_);
+    for (std::size_t attempt = 0; attempt < reseed_states.size(); ++attempt) {
+      move_group->setStartState(reseed_states[attempt]);
 
-    for (std::size_t orientation_index = 0; orientation_index < target_candidates.size(); ++orientation_index) {
-      const auto reseed_states = buildLocalReseedStates(seed_state, segment_start_pose, joint_model_group);
+      std::vector<geometry_msgs::msg::Pose> cartesian_waypoints;
+      cartesian_waypoints.push_back(target_pose);
 
-      for (std::size_t attempt = 0; attempt < reseed_states.size(); ++attempt) {
-        if (groupJointDistance(seed_state, reseed_states[attempt], joint_model_group) > local_reseed_max_joint_distance_) {
-          continue;
+      moveit_msgs::msg::RobotTrajectory candidate_trajectory;
+      moveit_msgs::msg::MoveItErrorCodes error_code;
+      const double fraction = move_group->computeCartesianPath(
+        cartesian_waypoints,
+        cartesian_step_,
+        candidate_trajectory,
+        true,
+        &error_code);
+
+      if (fraction > best_fraction) {
+        best_fraction = fraction;
+        best_error = error_code.val;
+        best_attempt = attempt;
+      }
+
+      if (fraction >= cartesian_min_fraction_ && error_code.val == moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
+        moveit::core::RobotState end_state(reseed_states[attempt]);
+        if (!applyTrajectoryEndpointToState(candidate_trajectory, end_state)) {
+          failure_details = "trajectory solved but endpoint propagation failed";
+          return false;
         }
 
-        move_group->setStartState(reseed_states[attempt]);
-
-        std::vector<geometry_msgs::msg::Pose> cartesian_waypoints;
-        cartesian_waypoints.push_back(target_candidates[orientation_index]);
-
-        moveit_msgs::msg::RobotTrajectory candidate_trajectory;
-        moveit_msgs::msg::MoveItErrorCodes error_code;
-        const double fraction = move_group->computeCartesianPath(
-          cartesian_waypoints,
-          cartesian_step_,
-          candidate_trajectory,
-          true,
-          &error_code);
-
-        if (fraction > best_fraction) {
-          best_fraction = fraction;
-          best_error = error_code.val;
-          best_attempt = attempt;
-          best_orientation = orientation_index;
+        winning_trajectory = std::move(candidate_trajectory);
+        winning_end_state = std::move(end_state);
+        if (attempt > 0) {
+          RCLCPP_INFO(
+            get_logger(),
+            "Cartesian segment recovered by local reseed: attempt=%zu/%zu, fraction=%.6f",
+            attempt,
+            reseed_states.size() - 1,
+            fraction);
         }
-
-        if (fraction >= cartesian_min_fraction_ && error_code.val == moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
-          moveit::core::RobotState end_state(reseed_states[attempt]);
-          if (!applyTrajectoryEndpointToState(candidate_trajectory, end_state)) {
-            failure_details = "trajectory solved but endpoint propagation failed";
-            return false;
-          }
-
-          winning_trajectory = std::move(candidate_trajectory);
-          winning_end_state = std::move(end_state);
-          if (attempt > 0 || orientation_index > 0) {
-            RCLCPP_INFO(
-              get_logger(),
-              "Cartesian segment recovered by exploration: orientation=%zu/%zu, attempt=%zu/%zu, fraction=%.6f",
-              orientation_index,
-              target_candidates.size() - 1,
-              attempt,
-              reseed_states.size() - 1,
-              fraction);
-          }
-          return true;
-        }
+        return true;
       }
     }
 
     std::ostringstream stream;
     stream << "best_fraction=" << best_fraction << ", best_error=" << best_error
-           << ", orientation_candidates=" << target_candidates.size() << ", best_orientation=" << best_orientation
-           << ", best_attempt=" << best_attempt;
+           << ", reseed_candidates=" << reseed_states.size() << ", best_attempt=" << best_attempt;
     failure_details = stream.str();
     return false;
   }
@@ -757,22 +556,15 @@ private:
       result.target_poses.push_back(makeTargetPose(index, points, frame_id, roll));
     }
 
+    move_group->setStartState(propagated_state);
+    move_group->setPoseTarget(result.target_poses.front(), end_effector_link_);
+
     mgi::MoveGroupInterface::Plan first_plan;
-    geometry_msgs::msg::Pose selected_first_pose;
-    std::string approach_failure_details;
-    const bool first_plan_success = planApproachWithExploration(
-      move_group,
-      propagated_state,
-      result.target_poses.front().pose,
-      first_plan,
-      selected_first_pose,
-      approach_failure_details);
-    if (!first_plan_success) {
-      result.failure_reason = "failed to plan approach to first waypoint: " + approach_failure_details;
+    const auto first_plan_result = move_group->plan(first_plan);
+    if (first_plan_result != moveit::core::MoveItErrorCode::SUCCESS) {
+      result.failure_reason = "failed to plan approach to first waypoint";
       return result;
     }
-
-    result.target_poses.front().pose = selected_first_pose;
 
     result.trajectories.push_back(first_plan.trajectory);
     result.completed_segments = 1;
@@ -858,112 +650,6 @@ private:
     return result;
   }
 
-  bool executePlannedResult(const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
-                            const RollPlanResult& plan_result,
-                            const std::string& frame_id) const
-  {
-    if (plan_result.trajectories.empty()) {
-      RCLCPP_ERROR(get_logger(), "execution requested but no planned segments are available");
-      return false;
-    }
-
-    moveit_msgs::msg::RobotTrajectory merged_trajectory = plan_result.trajectories.front();
-    auto& merged_joint_trajectory = merged_trajectory.joint_trajectory;
-
-    if (merged_joint_trajectory.points.empty()) {
-      RCLCPP_ERROR(get_logger(), "execution requested but first segment trajectory has no points");
-      return false;
-    }
-
-    std::int64_t merged_end_time_ns = durationToNanoseconds(merged_joint_trajectory.points.back().time_from_start);
-
-    for (std::size_t segment_index = 1; segment_index < plan_result.trajectories.size(); ++segment_index) {
-      const auto& segment_joint_trajectory = plan_result.trajectories[segment_index].joint_trajectory;
-      if (segment_joint_trajectory.points.empty()) {
-        continue;
-      }
-
-      if (merged_joint_trajectory.joint_names != segment_joint_trajectory.joint_names) {
-        RCLCPP_ERROR(
-          get_logger(),
-          "cannot merge segment %zu for execution because joint ordering differs",
-          segment_index);
-        return false;
-      }
-
-      const auto& merged_last_point = merged_joint_trajectory.points.back();
-      const auto& segment_first_point = segment_joint_trajectory.points.front();
-      if (merged_last_point.positions.size() != segment_first_point.positions.size()) {
-        RCLCPP_ERROR(
-          get_logger(),
-          "cannot merge segment %zu because boundary point dimensions differ",
-          segment_index);
-        return false;
-      }
-
-      const double boundary_distance = jointPointL1Distance(merged_last_point, segment_first_point);
-      if (boundary_distance > kMergeBoundaryJointTolerance) {
-        RCLCPP_ERROR(
-          get_logger(),
-          "segment %zu is not continuous with previous segment (joint L1 distance=%.6f)",
-          segment_index,
-          boundary_distance);
-        return false;
-      }
-
-      const std::int64_t segment_start_time_ns = durationToNanoseconds(segment_joint_trajectory.points.front().time_from_start);
-
-      for (std::size_t point_index = 1; point_index < segment_joint_trajectory.points.size(); ++point_index) {
-        auto shifted_point = segment_joint_trajectory.points[point_index];
-        const std::int64_t point_time_ns = durationToNanoseconds(shifted_point.time_from_start);
-        const std::int64_t relative_time_ns = std::max<std::int64_t>(0, point_time_ns - segment_start_time_ns);
-        shifted_point.time_from_start = nanosecondsToDuration(merged_end_time_ns + relative_time_ns);
-        merged_joint_trajectory.points.push_back(std::move(shifted_point));
-      }
-
-      merged_end_time_ns = durationToNanoseconds(merged_joint_trajectory.points.back().time_from_start);
-    }
-
-    const auto robot_model = move_group->getRobotModel();
-    if (!robot_model) {
-      RCLCPP_ERROR(get_logger(), "failed to access robot model for merged trajectory retiming");
-      return false;
-    }
-
-    moveit::core::RobotState start_state(robot_model);
-    moveit::core::robotStateMsgToRobotState(plan_result.start_state, start_state);
-    robot_trajectory::RobotTrajectory merged_robot_trajectory(robot_model, planning_group_);
-    merged_robot_trajectory.setRobotTrajectoryMsg(start_state, merged_trajectory);
-
-    trajectory_processing::TimeOptimalTrajectoryGeneration retimer;
-    const bool retimed = retimer.computeTimeStamps(
-      merged_robot_trajectory,
-      max_velocity_scale_,
-      max_acceleration_scale_);
-    if (!retimed) {
-      RCLCPP_ERROR(get_logger(), "failed to retime merged trajectory");
-      return false;
-    }
-
-    merged_robot_trajectory.getRobotTrajectoryMsg(merged_trajectory);
-
-    publishDisplayTrajectory(plan_result.start_state, std::vector<moveit_msgs::msg::RobotTrajectory>{ merged_trajectory });
-
-    mgi::MoveGroupInterface::Plan merged_plan;
-    merged_plan.trajectory = merged_trajectory;
-    const auto exec_result = move_group->execute(merged_plan);
-    if (exec_result != moveit::core::MoveItErrorCode::SUCCESS) {
-      RCLCPP_ERROR(get_logger(), "execution failed for merged trajectory");
-      return false;
-    }
-
-    if (!plan_result.target_poses.empty()) {
-      publishMarkers(plan_result.target_poses, plan_result.target_poses.size() - 1, frame_id);
-    }
-
-    return true;
-  }
-
   void handleWaypoints(const geometry_msgs::msg::PoseArray& message)
   {
     const auto reset_guard = std::shared_ptr<void>(nullptr, [this](void*) {
@@ -991,7 +677,7 @@ private:
 
     std::optional<RollPlanResult> best_result;
     for (double roll : roll_samples) {
-      auto plan_result = planForRoll(move_group, physical_points, frame_id, roll, false);
+      auto plan_result = planForRoll(move_group, physical_points, frame_id, roll, preview_execute_);
       if (plan_result.success) {
         best_result = std::move(plan_result);
         break;
@@ -1003,13 +689,6 @@ private:
     if (!best_result) {
       RCLCPP_ERROR(get_logger(), "Hybrid planner failed for all roll samples.");
       return;
-    }
-
-    if (preview_execute_) {
-      if (!executePlannedResult(move_group, *best_result, frame_id)) {
-        RCLCPP_ERROR(get_logger(), "Hybrid plan was found but execution failed.");
-        return;
-      }
     }
 
     if (enable_mtc_preview_) {
@@ -1072,13 +751,6 @@ private:
   bool enable_mtc_preview_;
   int local_reseed_attempts_;
   double local_reseed_distance_;
-  double local_reseed_max_joint_distance_;
-  int local_reseed_min_candidates_;
-  double ik_search_timeout_seconds_;
-  double ik_single_attempt_timeout_seconds_;
-  double cone_max_angle_deg_;
-  int cone_angle_steps_;
-  int cone_azimuth_samples_;
   std::vector<double> orientation_reference_axis_;
   std::vector<double> tool_rpy_offset_;
   tf2::Quaternion tool_offset_;

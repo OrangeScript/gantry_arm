@@ -8,7 +8,9 @@ endif()
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
+find_package(moveit_core REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(moveit_visual_tools REQUIRED)
 find_package(moveit_task_constructor_core REQUIRED)
@@ -19,12 +21,14 @@ find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(proj_interfaces REQUIRED)
 find_package(visualization_msgs REQUIRED)
 add_executable(add_stl_node src/add_stl_node.cpp)
 add_executable(waypoint_pub_node src/waypoint_pub_node.cpp)
 add_executable(mtc_linear_waypoint_node src/mtc_linear_waypoint_node.cpp)
 add_executable(hybrid_waypoint_executor_node src/hybrid_waypoint_executor_node.cpp)
 add_executable(orientation_space_sampler_node src/orientation_space_sampler_node.cpp)
+add_executable(hybrid_weld_task_server_node src/hybrid_weld_task_server_node.cpp)
 
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/test_planner.cpp)
   add_executable(test_planner src/test_planner.cpp)
@@ -99,6 +103,18 @@ ament_target_dependencies(
   tf2_geometry_msgs
   visualization_msgs
 )
+ament_target_dependencies(
+  hybrid_weld_task_server_node
+  rclcpp
+  rclcpp_action
+  geometry_msgs
+  moveit_core
+  moveit_msgs
+  moveit_ros_planning_interface
+  proj_interfaces
+  tf2
+  visualization_msgs
+)
 
 install(DIRECTORY meshes DESTINATION share/${PROJECT_NAME})
 install(TARGETS
@@ -119,6 +135,10 @@ install(TARGETS
 )
 install(TARGETS
   orientation_space_sampler_node
+  DESTINATION lib/${PROJECT_NAME}
+)
+install(TARGETS
+  hybrid_weld_task_server_node
   DESTINATION lib/${PROJECT_NAME}
 )
 

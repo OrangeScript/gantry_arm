@@ -38,7 +38,7 @@ def generate_launch_description():
                     {"enable_mtc_preview": False},
                     {"local_reseed_attempts": 6},
                     {"local_reseed_distance": 0.25},
-                    {"auto_execute": True},
+                    {"auto_execute": False},
                     {"output_marker_topic": "/hybrid_waypoint_markers"},
                     {"output_trajectory_topic": "/display_planned_path"},
                 ],
