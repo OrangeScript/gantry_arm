@@ -23,6 +23,7 @@ find_package(visualization_msgs REQUIRED)
 add_executable(add_stl_node src/add_stl_node.cpp)
 add_executable(waypoint_pub_node src/waypoint_pub_node.cpp)
 add_executable(mtc_linear_waypoint_node src/mtc_linear_waypoint_node.cpp)
+add_executable(hybrid_waypoint_executor_node src/hybrid_waypoint_executor_node.cpp)
 add_executable(orientation_space_sampler_node src/orientation_space_sampler_node.cpp)
 
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/test_planner.cpp)
@@ -79,6 +80,16 @@ ament_target_dependencies(
   tf2
 )
 ament_target_dependencies(
+  hybrid_waypoint_executor_node
+  rclcpp
+  geometry_msgs
+  moveit_msgs
+  moveit_ros_planning_interface
+  moveit_task_constructor_core
+  visualization_msgs
+  tf2
+)
+ament_target_dependencies(
   orientation_space_sampler_node
   rclcpp
   geometry_msgs
@@ -100,6 +111,10 @@ install(TARGETS
 )
 install(TARGETS
   mtc_linear_waypoint_node
+  DESTINATION lib/${PROJECT_NAME}
+)
+install(TARGETS
+  hybrid_waypoint_executor_node
   DESTINATION lib/${PROJECT_NAME}
 )
 install(TARGETS
