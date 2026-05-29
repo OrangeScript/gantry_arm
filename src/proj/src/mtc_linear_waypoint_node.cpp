@@ -309,17 +309,30 @@ private:
     task.enableIntrospection(true);
 
     auto current_state = std::make_unique<mtc::stages::CurrentState>("current_state");
+    // 需要保存裸指针，让各 roll 分支内的 GeneratePose 能监听 CurrentState 以获得场景上下文。
+    // 这不是所有权转移，task 仍然拥有 current_state 的所有权。
+    mtc::Stage* const current_state_ptr = current_state.get();
     task.add(std::move(current_state));
 
     const auto cartesian_planner = createCartesianPlanner();
     const auto free_planner = createFreePlanner();
     const auto roll_samples = buildCenteredRollSamples(std::max(1, num_roll_samples_));
 
-    // 顶层 Alternatives：每个子容器对应一种 roll 角。
-    // 分支数 = num_roll_samples，不随 waypoint 数量指数增长。
-    // 每个分支是串联 MoveTo 链：第一段自由规划，后续段 CartesianPath 直线连接。
-    // CartesianPath 从上一步关节状态出发做增量 IK，不产生跨点 Connect 组合爆炸。
+    // 顶层 Alternatives：每个子容器对应一种 roll 角，共 num_roll_samples 个分支。
+    //
+    // 每个分支的结构：
+    //   [Connect(OMPL)] [ComputeIK(GeneratePose(wp0), max_ik=K)] [MoveTo(Cartesian,wp1)] ... [MoveTo(Cartesian,wpN)]
+    //
+    // 为什么这样设计：
+    //   - wp0 用 Connect + ComputeIK：OMPL 做自由空间到达，ComputeIK 的 max_ik_solutions 触发
+    //     MoveIt IK 求解器对同一末端位姿做多次随机重种子，覆盖冗余机械臂的零空间。
+    //     这样每个 roll 分支在 wp0 就产生 K 条多样化关节配置，而不是只有 1 条。
+    //   - wp1..N 用 MoveTo(CartesianPath)：从 wp0 的每条关节配置出发向前传播，
+    //     CartesianPath 内部以上一步关节角为 IK 种子做增量求解，零空间自然连续演化，
+    //     不需要再枚举 IK 也不需要 Connect 跨点拼接。
+    //   - 搜索规模：O(N_roll × K_null × N_waypoints)，不随 waypoint 数量指数增长。
     auto roll_alternatives = std::make_unique<mtc::Alternatives>("roll_alternatives");
+
     for (std::size_t roll_idx = 0; roll_idx < roll_samples.size(); ++roll_idx) {
       const double roll = roll_samples[roll_idx];
       tf2::Quaternion local_roll;
@@ -329,22 +342,64 @@ private:
       auto branch = std::make_unique<mtc::SerialContainer>(
         "roll_" + std::to_string(roll_idx));
 
-      for (std::size_t pt_idx = 0; pt_idx < points.size(); ++pt_idx) {
+      // ---------- wp0：OMPL 到达 + 零空间多解 ----------
+      {
+        // Connect 阶段：用自由空间规划器把 CurrentState 的机器人状态连接到 wp0 的各 IK 解。
+        // 这里的 Connect 接收来自左侧（CurrentState）的前向状态，
+        // 和来自右侧（ComputeIK）的后向生成状态，在两者之间规划路径。
+        auto connect = std::make_unique<mtc::stages::Connect>(
+          "roll_" + std::to_string(roll_idx) + "_wp0_connect",
+          mtc::stages::Connect::GroupPlannerVector{ { planning_group_, free_planner } });
+        connect->setTimeout(stage_timeout_seconds_);
+        branch->add(std::move(connect));
+
+        // GeneratePose 为 wp0 生成固定目标位姿，每次 CurrentState 有解时触发一次。
+        // 监听 CurrentState 是为了继承正确的规划场景（planning scene）。
+        const auto [from0, to0] = referenceSegmentForPoint(0, points);
+        tf2::Quaternion q0 = buildBaseOrientation(from0, to0) * local_roll * tool_offset_;
+        q0.normalize();
+        geometry_msgs::msg::PoseStamped wp0_target;
+        wp0_target.header.frame_id = frame_id;
+        wp0_target.pose.position = points[0];
+        wp0_target.pose.orientation = toQuaternionMsg(q0);
+
+        auto gen_pose = std::make_unique<mtc::stages::GeneratePose>(
+          "roll_" + std::to_string(roll_idx) + "_wp0_pose");
+        gen_pose->setMonitoredStage(current_state_ptr);
+        gen_pose->setPose(wp0_target);
+
+        // ComputeIK 包裹 GeneratePose，对同一 wp0 位姿求多个 IK 解（零空间采样）。
+        // setMaxIKSolutions 控制对同一位姿最多保留多少个不同关节配置，
+        // setMinSolutionDistance 确保相邻 IK 解在关节空间中足够分散，真正覆盖零空间。
+        auto ik = std::make_unique<mtc::stages::ComputeIK>(
+          "roll_" + std::to_string(roll_idx) + "_wp0_ik",
+          std::move(gen_pose));
+        ik->setGroup(planning_group_);
+        ik->setIKFrame(end_effector_link_);
+        ik->setTimeout(stage_timeout_seconds_);
+        ik->setMaxIKSolutions(static_cast<std::uint32_t>(std::max(2, local_reseed_max_ik_solutions_)));
+        ik->setMinSolutionDistance(local_reseed_min_solution_distance_);
+        ik->properties().configureInitFrom(mtc::Stage::INTERFACE, { "target_pose" });
+        branch->add(std::move(ik));
+      }
+
+      // ---------- wp1..N：前向笛卡尔传播 ----------
+      // 每个 MoveTo 接收来自上一阶段的所有存活关节配置，各自尝试走直线到下一个目标位姿。
+      // 能成功的配置继续向下传播，失败的静默丢弃。
+      // 这是 A*-like 前向剪枝：越走越细，不需要回溯也不产生指数组合。
+      for (std::size_t pt_idx = 1; pt_idx < points.size(); ++pt_idx) {
         const auto [from, to] = referenceSegmentForPoint(pt_idx, points);
-        const tf2::Quaternion base_q = buildBaseOrientation(from, to);
-        tf2::Quaternion candidate = base_q * local_roll * tool_offset_;
-        candidate.normalize();
+        tf2::Quaternion q = buildBaseOrientation(from, to) * local_roll * tool_offset_;
+        q.normalize();
 
         geometry_msgs::msg::PoseStamped target;
         target.header.frame_id = frame_id;
         target.pose.position = points[pt_idx];
-        target.pose.orientation = toQuaternionMsg(candidate);
+        target.pose.orientation = toQuaternionMsg(q);
 
         auto move_stage = std::make_unique<mtc::stages::MoveTo>(
-          "point_" + std::to_string(pt_idx),
-          (pt_idx == 0)
-            ? std::static_pointer_cast<mtc::solvers::PlannerInterface>(free_planner)
-            : std::static_pointer_cast<mtc::solvers::PlannerInterface>(cartesian_planner));
+          "roll_" + std::to_string(roll_idx) + "_wp" + std::to_string(pt_idx),
+          cartesian_planner);
         move_stage->setGroup(planning_group_);
         move_stage->setIKFrame(end_effector_link_);
         move_stage->setTimeout(stage_timeout_seconds_);
