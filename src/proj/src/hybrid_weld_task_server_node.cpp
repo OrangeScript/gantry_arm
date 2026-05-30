@@ -1,3 +1,28 @@
+// =============================================================================
+// hybrid_weld_task_server_node.cpp
+//
+// 混合焊接任务规划 Action 服务器节点。
+//
+// 【整体设计】
+//   该节点提供一个 ROS 2 Action（ExecuteHybridWeldTask），接收一组三维路径点
+//   作为焊接任务描述，规划并（可选地）执行整条轨迹。
+//
+//   路径点按段（segment）划分：
+//     • linear_to_next = true  → 焊接段，需要严格笛卡尔直线运动
+//     • linear_to_next = false → 非线性过渡段，允许自由空间运动
+//
+//   核心算法：带 Beam Search 的逐段笛卡尔 IK 规划
+//     1. 规划接近（approach）到第一焊接点
+//     2. 对每个焊接段：线性插值 + 多次 IK 求解 + 零空间重播种，
+//        保留代价最低的 beam_width 个关节状态
+//     3. 转角处先尝试"原地旋转"过渡（TCP 固定，姿态 SLERP），
+//        失败则退回 OMPL 自由空间规划
+//     4. 选出整体代价最低的 beam 输出最终轨迹
+//
+//   代价函数综合考虑：关节位移总量、龙门/底座关节额外权重、关节极限罚项、
+//   焊枪绕切线的 roll 变化量。
+// =============================================================================
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -53,9 +78,10 @@ namespace mgi = moveit::planning_interface;
 namespace
 {
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kTinyValue = 1e-9;
-constexpr double kDuplicatePointDistance = 1e-4;
+constexpr double kTinyValue = 1e-9;               // 接近零的阈值，用于规避除零/退化向量
+constexpr double kDuplicatePointDistance = 1e-4;  // 两点距离小于此值视为重复点（米）
 
+// tf2 四元数 → geometry_msgs 四元数
 geometry_msgs::msg::Quaternion toQuaternionMsg(const tf2::Quaternion& quaternion)
 {
   geometry_msgs::msg::Quaternion message;
@@ -66,11 +92,13 @@ geometry_msgs::msg::Quaternion toQuaternionMsg(const tf2::Quaternion& quaternion
   return message;
 }
 
+// geometry_msgs 四元数 → tf2 四元数
 tf2::Quaternion toTfQuaternion(const geometry_msgs::msg::Quaternion& quaternion)
 {
   return tf2::Quaternion(quaternion.x, quaternion.y, quaternion.z, quaternion.w);
 }
 
+// 计算两个姿态之间的角距离（弧度），取两种符号下 dot 绝对值，避免 q 与 -q 的歧义
 double quaternionAngularDistance(const geometry_msgs::msg::Quaternion& lhs,
                                  const geometry_msgs::msg::Quaternion& rhs)
 {
@@ -82,6 +110,7 @@ double quaternionAngularDistance(const geometry_msgs::msg::Quaternion& lhs,
   return 2.0 * std::acos(dot);
 }
 
+// 两点欧氏距离（米）
 double pointDistance(const geometry_msgs::msg::Point& lhs, const geometry_msgs::msg::Point& rhs)
 {
   const double dx = lhs.x - rhs.x;
@@ -90,11 +119,13 @@ double pointDistance(const geometry_msgs::msg::Point& lhs, const geometry_msgs::
   return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+// geometry_msgs::Point → tf2::Vector3
 tf2::Vector3 toVector(const geometry_msgs::msg::Point& point)
 {
   return tf2::Vector3(point.x, point.y, point.z);
 }
 
+// 将 double[3] 归一化为单位向量；若输入无效则返回 fallback
 tf2::Vector3 normalizedOrFallback(const std::vector<double>& values, const tf2::Vector3& fallback)
 {
   if (values.size() != 3) {
@@ -109,6 +140,9 @@ tf2::Vector3 normalizedOrFallback(const std::vector<double>& values, const tf2::
   return vector.normalized();
 }
 
+// 生成以 0 为中心、均匀分布在 [0, 2π) 的 roll_count 个采样角度。
+// 采样顺序：先 0，再 ±step 交替排列，使得代价排序后靠近 0 的值优先被尝试。
+// 例：roll_count=4 → [0, π/2, -π/2, π]
 std::vector<double> buildCenteredRollSamples(int roll_count)
 {
   std::vector<double> values;
@@ -133,6 +167,7 @@ std::vector<double> buildCenteredRollSamples(int roll_count)
   return values;
 }
 
+// 将角度归一化到 (-π, π]
 double normalizeAngle(double angle)
 {
   while (angle > kPi) {
@@ -144,12 +179,16 @@ double normalizeAngle(double angle)
   return angle;
 }
 
+// 两个角度之间的最短弧距离（始终 >= 0）
 double angularDistance(double lhs, double rhs)
 {
   return std::abs(normalizeAngle(lhs - rhs));
 }
 }  // namespace
 
+// =============================================================================
+// HybridWeldTaskServerNode
+// =============================================================================
 class HybridWeldTaskServerNode : public rclcpp::Node
 {
 public:
@@ -242,18 +281,23 @@ public:
   }
 
 private:
+  // ── 数据结构 ────────────────────────────────────────────────────────────────
+
+  // 一个任务路径点：三维位置 + 是否需要线性（焊接）运动到下一点
   struct TaskPoint
   {
     geometry_msgs::msg::Point position;
     bool linear_to_next{ true };
   };
 
+  // IK 候选状态：关节构型 + 综合代价 + 对应的焊枪 roll 角 + 来源 beam 的索引
+  // 用于生成起始/过渡点的候选集合，供后续 MoveGroup 规划器或 Beam 使用
   struct StateCandidate
   {
     moveit::core::RobotState state;
     double cost{ 0.0 };
     double roll{ 0.0 };
-    std::size_t parent_index{ 0 };
+    std::size_t parent_index{ 0 };  // 在 beam 中对应的父 BeamState 下标
 
     explicit StateCandidate(const moveit::core::RobotState& robot_state)
     : state(robot_state)
@@ -261,10 +305,12 @@ private:
     }
   };
 
+  // Beam 中的一个节点：关节构型 + 到目前为止的所有轨迹片段 + 累计代价 + 当前 roll
+  // Beam Search 的"活跃前沿"中的每一个候选解
   struct BeamState
   {
     moveit::core::RobotState state;
-    std::vector<moveit_msgs::msg::RobotTrajectory> trajectories;
+    std::vector<moveit_msgs::msg::RobotTrajectory> trajectories;  // 已规划的所有轨迹段（按顺序）
     double cost{ 0.0 };
     double roll{ 0.0 };
 
@@ -274,13 +320,15 @@ private:
     }
   };
 
+  // 焊接段规划中的一条路径候选：包含从起始到当前步的所有中间关节状态序列
+  // 用于笛卡尔插值过程中逐步延伸路径
   struct WeldPathCandidate
   {
-    moveit::core::RobotState state;
-    std::vector<moveit::core::RobotState> states;
-    double incremental_cost{ 0.0 };
+    moveit::core::RobotState state;               // 当前步的末端关节状态
+    std::vector<moveit::core::RobotState> states; // 从段起点到当前步的完整关节状态序列
+    double incremental_cost{ 0.0 };               // 相对于 input_beam 源状态的增量代价
     double roll{ 0.0 };
-    std::size_t source_index{ 0 };
+    std::size_t source_index{ 0 };                // 对应 input_beam 中的起源 BeamState 索引
 
     explicit WeldPathCandidate(const moveit::core::RobotState& robot_state)
     : state(robot_state)
@@ -288,6 +336,7 @@ private:
     }
   };
 
+  // 规划主函数 planHybridTask 的输出汇总结构
   struct PlanOutput
   {
     moveit_msgs::msg::RobotState start_state;
@@ -300,6 +349,9 @@ private:
     std::string message;
   };
 
+  // ── 工具方法 ────────────────────────────────────────────────────────────────
+
+  // 安全地读取/声明 ROS 参数：若已声明则直接读取，否则用 default_value 声明并返回
   template <typename T>
   T getOrDeclareParameter(const std::string& name, const T& default_value)
   {
@@ -309,6 +361,11 @@ private:
     return declare_parameter<T>(name, default_value);
   }
 
+  // ── MoveIt 初始化 ────────────────────────────────────────────────────────────
+
+  // 由定时器反复触发（250 ms），直到 PlanningSceneMonitor 成功初始化后取消定时器。
+  // 延迟初始化是为了等待 /robot_description 等参数服务器就绪。
+  // requestPlanningSceneState() 会向 move_group 拉取完整快照，确保已有的碰撞体不被漏掉。
   void initializeMoveIt()
   {
     if (planning_scene_monitor_) {
@@ -330,11 +387,15 @@ private:
     planning_scene_monitor_->startSceneMonitor();
     planning_scene_monitor_->startWorldGeometryMonitor();
     planning_scene_monitor_->startStateMonitor();
+    planning_scene_monitor_->requestPlanningSceneState();
 
     init_timer_->cancel();
     RCLCPP_INFO(get_logger(), "PlanningSceneMonitor is ready for hybrid weld planning.");
   }
 
+  // ── Action 服务器回调 ─────────────────────────────────────────────────────────
+
+  // 目标接受/拒绝回调：原子标志 busy_ 防止并发执行；同时校验路径点数量
   rclcpp_action::GoalResponse handleGoal(
     const rclcpp_action::GoalUUID&,
     std::shared_ptr<const ExecuteHybridWeldTask::Goal> goal)
@@ -354,6 +415,7 @@ private:
     return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
   }
 
+  // 取消回调：立即调用 MoveGroupInterface::stop() 打断正在执行的轨迹
   rclcpp_action::CancelResponse handleCancel(const std::shared_ptr<GoalHandleExecuteHybridWeldTask>&)
   {
     std::lock_guard<std::mutex> lock(active_move_group_mutex_);
@@ -364,11 +426,14 @@ private:
     return rclcpp_action::CancelResponse::ACCEPT;
   }
 
+  // 目标被接受后立即在独立线程中执行，避免阻塞 Action 服务器的 executor 线程
   void handleAccepted(const std::shared_ptr<GoalHandleExecuteHybridWeldTask>& goal_handle)
   {
     std::thread([this, goal_handle]() { execute(goal_handle); }).detach();
   }
 
+  // 创建每次规划独用的 MoveGroupInterface 实例
+  // 注意：用 shared_ptr 别名（无析构器）将 this 封装为 Node 共享指针，避免所有权转移
   std::shared_ptr<mgi::MoveGroupInterface> createMoveGroup() const
   {
     auto non_const_this = const_cast<HybridWeldTaskServerNode*>(this);
@@ -379,6 +444,12 @@ private:
     return move_group;
   }
 
+  // ── 主执行函数 ───────────────────────────────────────────────────────────────
+  // 流程：
+  //   1. 加锁（同一时刻只允许一个目标）
+  //   2. 调用 planHybridTask 规划全部轨迹
+  //   3. 发布可视化（DisplayTrajectory + MarkerArray）
+  //   4. 若 goal->execute == true，依次执行每条轨迹段
   void execute(const std::shared_ptr<GoalHandleExecuteHybridWeldTask>& goal_handle)
   {
     std::lock_guard<std::mutex> execution_lock(execution_mutex_);
@@ -388,6 +459,7 @@ private:
     const auto goal = goal_handle->get_goal();
     const std::size_t total_segments = goal->task.points.size() - 1;
 
+    // RAII 清理：无论是成功/失败/取消，执行完毕后都重置 move_group 并解除 busy 标志
     auto reset_guard = std::shared_ptr<void>(nullptr, [this](void*) {
       {
         std::lock_guard<std::mutex> lock(active_move_group_mutex_);
@@ -506,6 +578,8 @@ private:
     goal_handle->succeed(result);
   }
 
+  // ── 规划主函数 ───────────────────────────────────────────────────────────────
+  // 依次完成：解析输入点 → 接近规划 → 逐段（焊接/过渡/转角）规划 → 输出最优 beam
   bool planHybridTask(
     const ExecuteHybridWeldTask::Goal& goal,
     const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
@@ -517,6 +591,7 @@ private:
       goal.task.header.frame_id.empty() ? pose_reference_frame_ : goal.task.header.frame_id;
     output.frame_id = pose_reference_frame_;
 
+    // 将所有路径点从输入坐标系变换到规划参考坐标系，并合并重复点
     try {
       output.points = parseTaskPoints(goal, frame_id);
     } catch (const tf2::TransformException& exception) {
@@ -562,6 +637,7 @@ private:
 
     publish_feedback("planning_approach", 0, 0.05F);
     publishMarkers(output.points, 0, 0, output.frame_id, false);
+    // 规划从当前机器人位姿到第一焊接点的接近轨迹，返回初始 beam
     auto beam = planApproachToFirstPoint(
       move_group,
       *current_state,
@@ -594,6 +670,8 @@ private:
       publish_feedback("planning_segment", segment_index, progress);
       publishMarkers(output.points, output.completed_segments, segment_index, output.frame_id, false);
 
+      // ── 自由过渡段（linear_to_next = false） ────────────────────────────────
+      // 当前点到下一点允许非直线运动，直接用 OMPL 自由空间规划
       if (!output.points[segment_index].linear_to_next) {
         beam = planFreeTransitionToPoint(
           move_group,
@@ -613,9 +691,12 @@ private:
         continue;
       }
 
+      // ── 转角过渡（焊接段方向改变） ────────────────────────────────────────────
+      // 当相邻两段方向不共线时，需要在角点处调整焊枪姿态到下一段所需的方向
       if (segment_index > 0 && !segmentsNearlyCollinear(output.points, segment_index - 1, segment_index)) {
         std::vector<BeamState> corner_beam;
         if (enable_in_place_corner_transition_) {
+          // 优先：TCP 固定在角点，姿态在关节零空间内做 SLERP 旋转（无位移，速度最快）
           corner_beam = planInPlaceCornerTransition(
             beam,
             joint_model_group,
@@ -632,6 +713,7 @@ private:
             "In-place corner transition failed at segment %zu, trying free-space fallback: %s",
             segment_index,
             output.message.c_str());
+          // 回退：用 OMPL 规划从当前 beam 到下一段起始姿态的自由轨迹
           beam = planCornerTransition(
             move_group,
             beam,
@@ -652,6 +734,7 @@ private:
         }
       }
 
+      // ── 焊接段（笛卡尔直线，linear_to_next = true） ─────────────────────────
       beam = planWeldSegment(
         beam,
         joint_model_group,
@@ -675,6 +758,7 @@ private:
         false);
     }
 
+    // 所有段规划完毕，从最终 beam 中选代价最低的路径输出
     std::sort(beam.begin(), beam.end(), [](const BeamState& lhs, const BeamState& rhs) {
       return lhs.cost < rhs.cost;
     });
@@ -686,6 +770,7 @@ private:
     return true;
   }
 
+  // 解析输入路径点：执行坐标系变换、去除重复点，并确保最后一点的 linear_to_next=false
   std::vector<TaskPoint> parseTaskPoints(const ExecuteHybridWeldTask::Goal& goal,
                                          const std::string& source_frame) const
   {
@@ -710,6 +795,8 @@ private:
     return points;
   }
 
+  // 用 TF2 将单个点从 source_frame 变换到 pose_reference_frame_；
+  // 若帧相同则直接返回，避免不必要的 TF 查询
   geometry_msgs::msg::Point transformPoint(const geometry_msgs::msg::Point& point,
                                            const std::string& source_frame) const
   {
@@ -729,6 +816,21 @@ private:
     return transformed.point;
   }
 
+  // ── 接近规划 ─────────────────────────────────────────────────────────────────
+  // 从机器人当前位姿规划到第一焊接点，建立初始 beam。
+  //
+  // 两步策略：
+  //   1. 快速路径（enable_fast_pose_approach_）：
+  //      枚举 approach_roll_samples_ 个 roll 角，对每个 roll 用
+  //      MoveGroup 姿态规划（planToPose），直接得到可用的 beam 状态。
+  //      优点：速度快；缺点：对复杂场景成功率较低。
+  //
+  //   2. IK 候选路径（appendReachableStartCandidates）：
+  //      先用 generateStartCandidates 在第一焊接点枚举大量 IK 解，
+  //      再依次调用 MoveGroup 关节规划（planToState）进行可达性验证，
+  //      填充 beam 直到达到 target_beam 宽度。
+  //
+  //   若两步后 beam 仍为空，以更大的播种数量再尝试一次（nullspace_samples_at_start_）。
   std::vector<BeamState> planApproachToFirstPoint(
     const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
     const moveit::core::RobotState& current_state,
@@ -801,6 +903,8 @@ private:
     return beam;
   }
 
+  // 对 generateStartCandidates 的结果按代价排序后，依次尝试 MoveGroup 关节规划，
+  // 将成功的结果追加到 beam 中，直到达到 target_beam 宽度为止
   void appendReachableStartCandidates(
     const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
     const moveit::core::RobotState& current_state,
@@ -842,6 +946,17 @@ private:
     }
   }
 
+  // ── 原地转角过渡 ─────────────────────────────────────────────────────────────
+  // 在转角处保持 TCP 位置不动，通过关节零空间运动将焊枪姿态从当前方向 SLERP 旋转
+  // 到下一焊接段所需的方向。
+  //
+  // 外层循环：对 input_beam 中的每个源状态 × 每个目标 roll 角
+  //   内层循环：corner_orientation_steps_ 个 SLERP 步骤
+  //     每步：以当前 active 候选为种子，多次 IK（corner_nullspace_samples_per_step_），
+  //           只保留满足碰撞/关节限幅/最大跃变的解；保留 keep_width*2 个中间候选，
+  //           最终收敛到 keep_width 个最优解输出
+  //
+  // 失败条件：任何 SLERP 中间步找不到有效 IK 解（roll_failed = true）
   std::vector<BeamState> planInPlaceCornerTransition(
     const std::vector<BeamState>& input_beam,
     const moveit::core::JointModelGroup* joint_model_group,
@@ -881,15 +996,18 @@ private:
     std::vector<WeldPathCandidate> final_candidates;
     for (std::size_t source_index = 0; source_index < input_beam.size(); ++source_index) {
       const auto& source = input_beam[source_index];
+      // 读取 TCP 当前姿态作为 SLERP 起点
       const auto start_pose = currentEndEffectorPose(source.state);
       tf2::Quaternion start_orientation = toTfQuaternion(start_pose.orientation);
       start_orientation.normalize();
 
       for (double target_roll : roll_samples) {
+        // 计算下一段的目标姿态（角点位置 + 下一段方向 + 目标 roll）
         const auto target_pose = makeTargetPose(corner_point, next_point, corner_point, target_roll);
         tf2::Quaternion target_orientation = toTfQuaternion(target_pose.orientation);
         target_orientation.normalize();
 
+        // active = 当前 SLERP 步的所有存活候选，从源状态初始化
         std::vector<WeldPathCandidate> active;
         WeldPathCandidate initial(source.state);
         initial.source_index = source_index;
@@ -899,20 +1017,29 @@ private:
 
         bool roll_failed = false;
         for (int step = 1; step <= step_count; ++step) {
+          // 当前 SLERP 比例：0 = 起始姿态，1 = 目标姿态
           const double ratio = static_cast<double>(step) / static_cast<double>(step_count);
           tf2::Quaternion step_orientation = start_orientation.slerp(target_orientation, ratio);
           step_orientation.normalize();
 
+          // TCP 位置固定在角点，只改变姿态
           geometry_msgs::msg::Pose step_pose;
           step_pose.position = corner_point;
           step_pose.orientation = toQuaternionMsg(step_orientation);
 
           std::vector<WeldPathCandidate> next_candidates;
           for (const auto& parent : active) {
+            // 对每个父候选尝试多个 IK 种子
             for (int attempt = 0; attempt <= std::max(0, corner_nullspace_samples_per_step_); ++attempt) {
               moveit::core::RobotState seed_state(parent.state);
               if (attempt > 0) {
-                seed_state.setToRandomPositionsNearBy(joint_model_group, parent.state, local_reseed_distance_);
+                // 每 4 次完全随机，其余在 start_reseed_distance_ 邻域内扰动
+                // 宽范围播种是为了充分探索零空间，找到姿态变化而位置不变的解
+                if (attempt % 4 == 0) {
+                  seed_state.setToRandomPositions(joint_model_group);
+                } else {
+                  seed_state.setToRandomPositionsNearBy(joint_model_group, parent.state, start_reseed_distance_);
+                }
               }
 
               moveit::core::RobotState candidate_state(seed_state);
@@ -965,14 +1092,16 @@ private:
                                      roll_distance_weight_ * angularDistance(rhs.roll, source.roll);
             return lhs_score < rhs_score;
           });
-          if (next_candidates.size() > keep_width) {
-            next_candidates.erase(next_candidates.begin() + static_cast<std::ptrdiff_t>(keep_width),
+          // 中间步骤保留 keep_width*2，减少过早剪枝导致的路径丢失
+          if (next_candidates.size() > keep_width * 2) {
+            next_candidates.erase(next_candidates.begin() + static_cast<std::ptrdiff_t>(keep_width * 2),
                                   next_candidates.end());
           }
           active = std::move(next_candidates);
         }
 
         if (!roll_failed) {
+          // 成功完成所有 SLERP 步骤，追加 roll 偏差代价并加入最终候选集
           for (auto& candidate : active) {
             candidate.incremental_cost += roll_distance_weight_ * angularDistance(target_roll, source.roll);
             final_candidates.push_back(std::move(candidate));
@@ -986,6 +1115,7 @@ private:
       return {};
     }
 
+    // 按累计代价排序，保留最优的 keep_width 个
     std::sort(final_candidates.begin(), final_candidates.end(), [&](const WeldPathCandidate& lhs,
                                                                     const WeldPathCandidate& rhs) {
       return input_beam[lhs.source_index].cost + lhs.incremental_cost <
@@ -996,6 +1126,7 @@ private:
                              final_candidates.end());
     }
 
+    // 将候选序列转换为 BeamState（生成 TOTG 时间参数化轨迹）
     const auto robot_model = input_beam.front().state.getRobotModel();
     std::vector<BeamState> output_beam;
     output_beam.reserve(final_candidates.size());
@@ -1013,6 +1144,11 @@ private:
     return output_beam;
   }
 
+  // ── 自由空间转角过渡（回退策略） ─────────────────────────────────────────────
+  // 当原地转角失败时，改用 OMPL 自由规划：
+  //   1. generateTransitionCandidates 生成角点处多 roll × 零空间采样的 IK 候选集
+  //   2. 对每个候选从 beam 中对应的父状态出发，调用 MoveGroup 关节规划
+  //   3. 返回成功规划的前 beam_width_ 个结果
   std::vector<BeamState> planCornerTransition(
     const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
     const std::vector<BeamState>& beam,
@@ -1064,6 +1200,9 @@ private:
     return next_beam;
   }
 
+  // ── 自由过渡到非线性段的目标点 ────────────────────────────────────────────────
+  // 处理 linear_to_next=false 的段：用 OMPL 规划到目标点，逻辑与 planCornerTransition
+  // 基本相同，区别在于用 target_point_index 指定目标而非段索引
   std::vector<BeamState> planFreeTransitionToPoint(
     const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
     const std::vector<BeamState>& beam,
@@ -1074,6 +1213,7 @@ private:
     double,
     std::string& failure_message)
   {
+    // tangent_index 用于确定目标点处的焊枪朝向（切线方向）
     const std::size_t tangent_index =
       target_point_index + 1 < points.size() ? target_point_index : target_point_index - 1;
     auto candidates = generateTransitionCandidates(
@@ -1117,6 +1257,13 @@ private:
     return next_beam;
   }
 
+  // ── 焊接段笛卡尔规划（Beam Search 核心） ─────────────────────────────────────
+  // 将 start→goal 等分为 step_count 个插值点（步长 cartesian_step_），
+  // 在每个步骤对所有活跃候选做 IK 求解（带零空间重播种），
+  // 过滤碰撞/关节跃变/重复解后保留代价最低的 beam_width_ 个候选向前传播。
+  //
+  // IK 有效性判断（validity_callback）在 IK 求解器内部调用，拦截碰撞状态，
+  // 避免浪费时间在明显无效的解上做后处理。
   std::vector<BeamState> planWeldSegment(
     const std::vector<BeamState>& input_beam,
     const moveit::core::JointModelGroup* joint_model_group,
@@ -1132,7 +1279,9 @@ private:
       return {};
     }
 
+    // 按 cartesian_step_ 计算插值步数
     const int step_count = std::max(1, static_cast<int>(std::ceil(distance / std::max(cartesian_step_, 1e-4))));
+    // 将 input_beam 转换为 WeldPathCandidate（初始化状态序列）
     std::vector<WeldPathCandidate> active;
     active.reserve(input_beam.size());
     for (std::size_t index = 0; index < input_beam.size(); ++index) {
@@ -1144,12 +1293,14 @@ private:
       active.push_back(std::move(candidate));
     }
 
+    // 锁定规划场景用于碰撞检测（整个 planWeldSegment 调用期间持有只读锁）
     planning_scene_monitor::LockedPlanningSceneRO scene(planning_scene_monitor_);
     if (!scene) {
       failure_message = "Failed to read planning scene while planning weld segment.";
       return {};
     }
 
+    // IK 有效性回调：在 IK 内部过滤关节越界和碰撞状态
     auto validity_callback =
       [&](moveit::core::RobotState* state, const moveit::core::JointModelGroup* group, const double* solution) {
         moveit::core::RobotState state_copy(*state);
@@ -1160,6 +1311,7 @@ private:
       };
 
     for (int step = 1; step <= step_count; ++step) {
+      // 线性插值得到当前步的目标位置
       const double ratio = static_cast<double>(step) / static_cast<double>(step_count);
       geometry_msgs::msg::Point interpolated;
       interpolated.x = start.x + (goal.x - start.x) * ratio;
@@ -1168,7 +1320,10 @@ private:
 
       std::vector<WeldPathCandidate> next_candidates;
       for (const auto& parent : active) {
+        // 目标姿态：当前插值位置 + 焊缝切线方向 + 保持父节点的 roll
         const auto target_pose = makeTargetPose(start, goal, interpolated, parent.roll);
+        // attempt=0：以父状态直接作 IK 种子（最近邻解，连续性最好）
+        // attempt>0：在 local_reseed_distance_ 邻域内随机扰动（探索零空间）
         for (int attempt = 0; attempt <= std::max(0, nullspace_samples_per_step_); ++attempt) {
           moveit::core::RobotState seed_state(parent.state);
           if (attempt > 0) {
@@ -1257,6 +1412,13 @@ private:
     return output_beam;
   }
 
+  // ── IK 候选生成（起始点） ─────────────────────────────────────────────────────
+  // 在路径起始点枚举所有 roll 采样 × reseed_attempts 次 IK 尝试，
+  // 生成满足碰撞约束的候选关节状态集合，用于后续 MoveGroup 可达性规划。
+  //
+  // 播种策略：attempt=0 用 seed_state 直接求解；
+  //            attempt%4==0 完全随机；其余在 reseed_distance 邻域内扰动
+  // 代价 = 关节距离 + 关节极限罚 + roll 偏差（可选 preferred_roll）
   std::vector<StateCandidate> generateStartCandidates(
     const moveit::core::RobotState& seed_state,
     const moveit::core::JointModelGroup* joint_model_group,
@@ -1332,6 +1494,9 @@ private:
     return candidates;
   }
 
+  // ── IK 候选生成（过渡点，基于当前 beam） ─────────────────────────────────────
+  // 与 generateStartCandidates 类似，但种子来自 beam 的每个父状态（而非固定 seed），
+  // 代价计入父状态的累积代价 + 关节距离 + roll 变化 + 关节极限罚
   std::vector<StateCandidate> generateTransitionCandidates(
     const std::vector<BeamState>& beam,
     const moveit::core::JointModelGroup* joint_model_group,
@@ -1402,6 +1567,9 @@ private:
     return candidates;
   }
 
+  // ── MoveGroup 封装（关节目标） ─────────────────────────────────────────────
+  // 用 OMPL 规划从 start_state 到 goal_state 的关节轨迹；
+  // 成功后更新 end_state 为轨迹末端的实际关节值（可能与 goal_state 略有偏差）
   bool planToState(
     const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
     const moveit::core::RobotState& start_state,
@@ -1430,6 +1598,9 @@ private:
     return true;
   }
 
+  // ── MoveGroup 封装（姿态目标） ─────────────────────────────────────────────
+  // 用 OMPL 规划到目标笛卡尔姿态；规划成功后额外验证实际到达位置/姿态误差
+  // 不超过容差的 4 倍，防止规划器报告"成功"但末端偏差过大
   bool planToPose(
     const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
     const moveit::core::RobotState& start_state,
@@ -1481,6 +1652,8 @@ private:
     return updated;
   }
 
+  // 将关节状态序列转换为带时间戳的 RobotTrajectory（TOTG 时间参数化）。
+  // 若 TOTG 失败则退回均匀 weld_point_duration_ 时间间隔。
   moveit_msgs::msg::RobotTrajectory makeTrajectoryFromStates(
     const std::vector<moveit::core::RobotState>& states,
     const moveit::core::RobotModelConstPtr& robot_model,
@@ -1508,6 +1681,11 @@ private:
     return message;
   }
 
+  // 构造焊接目标姿态：
+  //   X 轴 = 焊缝切线方向（segment_start→segment_end）
+  //   Y 轴 = reference × X（由 orientation_reference_axis_ 决定，默认 (0,0,-1)）
+  //   Z 轴 = X × Y
+  //   再绕 X 轴旋转 roll 角，最后叠加 tool_offset_（工具安装偏置）
   geometry_msgs::msg::Pose makeTargetPose(const geometry_msgs::msg::Point& segment_start,
                                           const geometry_msgs::msg::Point& segment_end,
                                           const geometry_msgs::msg::Point& target_point,
@@ -1559,6 +1737,8 @@ private:
     return quaternion;
   }
 
+  // 判断相邻两段是否近似共线（点积 > 0.999，约 2.6°）；
+  // 共线时不需要转角过渡，直接继续下一个焊接段
   bool segmentsNearlyCollinear(const std::vector<TaskPoint>& points,
                                std::size_t previous_segment,
                                std::size_t current_segment) const
@@ -1573,6 +1753,7 @@ private:
     return previous.dot(current) > 0.999;
   }
 
+  // 通过正运动学获取当前末端执行器在世界坐标系下的位姿
   geometry_msgs::msg::Pose currentEndEffectorPose(const moveit::core::RobotState& state) const
   {
     moveit::core::RobotState state_copy(state);
@@ -1592,6 +1773,7 @@ private:
     return pose;
   }
 
+  // 规划组内所有关节的 L1 距离（绝对值之和），用作整体关节运动量的代价度量
   double groupJointDistance(const moveit::core::RobotState& lhs,
                             const moveit::core::RobotState& rhs,
                             const moveit::core::JointModelGroup* joint_model_group) const
@@ -1608,6 +1790,8 @@ private:
     return distance;
   }
 
+  // 仅统计名称含 "gantry" 或 "base_" 的关节的位移，
+  // 用于在代价函数中额外惩罚龙门/底座运动（通常机械效率低、耗时长）
   double gantryDistance(const moveit::core::RobotState& lhs,
                         const moveit::core::RobotState& rhs,
                         const moveit::core::JointModelGroup* joint_model_group) const
@@ -1628,6 +1812,8 @@ private:
     return distance;
   }
 
+  // 关节极限罚项：= 1 / max(0.02, 最小关节边界距离)
+  // 关节越靠近极限，代价越高，引导规划器远离奇异/极限区域
   double jointLimitPenalty(const moveit::core::RobotState& state,
                            const moveit::core::JointModelGroup* joint_model_group) const
   {
@@ -1639,6 +1825,9 @@ private:
     return 1.0 / std::max(0.02, distance);
   }
 
+  // 单步代价 = 关节距离权重 × L1关节距离
+  //           + 龙门运动权重 × 龙门关节距离
+  //           + 关节极限权重 × 极限罚项
   double scoreStep(const moveit::core::RobotState& previous,
                    const moveit::core::RobotState& current,
                    const moveit::core::JointModelGroup* joint_model_group) const
@@ -1648,6 +1837,8 @@ private:
            joint_limit_weight_ * jointLimitPenalty(current, joint_model_group);
   }
 
+  // 判断候选状态与现有候选集中任意一个的 L1 关节距离是否超过 min_distance，
+  // 用于去除过于相近的冗余解，保证 beam 多样性（重载 StateCandidate 版本）
   bool isDistinct(const moveit::core::RobotState& state,
                   const std::vector<StateCandidate>& candidates,
                   const moveit::core::JointModelGroup* joint_model_group,
@@ -1661,6 +1852,7 @@ private:
     return true;
   }
 
+  // 同上，重载 WeldPathCandidate 版本（用于焊接段规划中的步内去重）
   bool isDistinct(const moveit::core::RobotState& state,
                   const std::vector<WeldPathCandidate>& candidates,
                   const moveit::core::JointModelGroup* joint_model_group,
@@ -1674,6 +1866,7 @@ private:
     return true;
   }
 
+  // 发布 RViz DisplayTrajectory，用于轨迹可视化预览
   void publishDisplayTrajectory(const moveit_msgs::msg::RobotState& start_state,
                                 const std::vector<moveit_msgs::msg::RobotTrajectory>& trajectories) const
   {
@@ -1683,6 +1876,13 @@ private:
     display_trajectory_pub_->publish(display);
   }
 
+  // 发布 RViz MarkerArray，显示任务路径点和状态：
+  //   • 折线：所有路径点连线（青绿色）
+  //   • 球体：每个路径点，颜色含义：
+  //       红色 = 失败的当前活跃点
+  //       黄色 = 当前活跃点（规划中）
+  //       绿色 = 已完成的点
+  //       橙色 = 待规划的点
   void publishMarkers(const std::vector<TaskPoint>& points,
                       std::size_t completed_segments,
                       std::size_t active_segment,
@@ -1763,11 +1963,13 @@ private:
     return std::max(min_value, std::min(value, max_value));
   }
 
+  // 返回一个哨兵值，表示"当前没有活跃段"，用于 publishMarkers 的颜色逻辑判断
   static std::size_t noActiveSegment()
   {
     return std::numeric_limits<std::size_t>::max();
   }
 
+  // ── 成员变量 ─────────────────────────────────────────────────────────────────
   rclcpp_action::Server<ExecuteHybridWeldTask>::SharedPtr action_server_;
   rclcpp::Publisher<moveit_msgs::msg::DisplayTrajectory>::SharedPtr display_trajectory_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
