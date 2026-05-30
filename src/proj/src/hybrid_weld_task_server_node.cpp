@@ -519,6 +519,8 @@ private:
         publish_feedback(stage, segment, progress);
       },
       [&]() { return goal_handle->is_canceling(); });
+    
+    //先看看上一句，再研究一下下面这个函数的用处。
 
     publishDisplayTrajectory(plan_output.start_state, plan_output.trajectories);
 
@@ -579,7 +581,42 @@ private:
   }
 
   // ── 规划主函数 ───────────────────────────────────────────────────────────────
-  // 依次完成：解析输入点 → 接近规划 → 逐段（焊接/过渡/转角）规划 → 输出最优 beam
+  //
+  // planHybridTask：混合焊接任务的顶层规划编排函数。
+  //
+  // 【职责】
+  //   将一个由多个三维路径点描述的焊接任务规划为一组可执行的关节轨迹序列。
+  //   规划成功后，所有轨迹写入 output.trajectories，调用方再负责执行。
+  //
+  // 【整体流程】
+  //   Stage 0  输入校验与坐标变换
+  //   Stage 1  接近规划（当前位姿 → 第一焊接点），建立初始 Beam
+  //   Stage 2  逐段规划主循环（对每个 segment_index）：
+  //              ├─ 自由过渡段（linear_to_next=false）→ planFreeTransitionToPoint
+  //              ├─ 焊接转角（方向改变）             → planInPlaceCornerTransition
+  //              │                                       └─ 失败则回退 planCornerTransition
+  //              └─ 焊接直线段（linear_to_next=true） → planWeldSegment
+  //   Stage 3  从最终 beam 中选代价最低的路径，写入 output
+  //
+  // 【Beam Search 说明】
+  //   "beam" 是一组 BeamState，每个 BeamState 代表一条从任务起点到当前段末尾
+  //   的完整轨迹候选，携带：
+  //     • state         ── 当前段末尾的机器人关节构型
+  //     • trajectories  ── 已规划的所有轨迹段（按时间顺序）
+  //     • cost          ── 累计代价（关节位移 + 龙门运动 + 关节极限罚 + roll 偏差）
+  //     • roll          ── 当前焊枪绕焊缝切线的旋转角
+  //   每段规划后只保留代价最低的 beam_width_ 个候选，避免组合爆炸。
+  //
+  // 【参数】
+  //   goal             ── Action Goal，包含路径点列表、execute 标志、速度/加速比例
+  //   move_group       ── 本次任务专用的 MoveGroupInterface（已设置速度/加速比例）
+  //   output           ── [out] 规划结果，包含轨迹、代价、失败阶段等
+  //   publish_feedback ── 进度回调，供 execute() 向 Action Client 汇报
+  //   is_canceling     ── 取消检测回调，规划循环每段开始前检查一次
+  //
+  // 【返回值】
+  //   true  ── 所有段规划成功，output.trajectories 已填充
+  //   false ── 规划失败，output.failed_stage / output.message 说明失败原因
   bool planHybridTask(
     const ExecuteHybridWeldTask::Goal& goal,
     const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
@@ -587,11 +624,19 @@ private:
     const std::function<void(const std::string&, std::size_t, float)>& publish_feedback,
     const std::function<bool()>& is_canceling)
   {
+    // ── Stage 0a：确定输入坐标系 ────────────────────────────────────────────────
+    // 若 Goal 的 header.frame_id 为空，则退化为规划参考坐标系（无需 TF 变换）
     const std::string frame_id =
       goal.task.header.frame_id.empty() ? pose_reference_frame_ : goal.task.header.frame_id;
+    // output.frame_id 始终记录规划参考坐标系，用于后续 Marker 发布
     output.frame_id = pose_reference_frame_;
 
-    // 将所有路径点从输入坐标系变换到规划参考坐标系，并合并重复点
+    // ── Stage 0b：解析并变换路径点 ──────────────────────────────────────────────
+    // parseTaskPoints 会：
+    //   1. 对每个输入点调用 transformPoint（TF 查询，超时由 tf_timeout_seconds_ 控制）
+    //   2. 合并距离 < kDuplicatePointDistance 的相邻重复点（保留后者的 linear_to_next）
+    //   3. 强制最后一个点的 linear_to_next = false（任务结束不需要继续焊接）
+    // TF 变换失败时抛出 tf2::TransformException，此处捕获并转为规划失败
     try {
       output.points = parseTaskPoints(goal, frame_id);
     } catch (const tf2::TransformException& exception) {
@@ -601,14 +646,20 @@ private:
       return false;
     }
 
+    // ── Stage 0c：输入点数量校验 ────────────────────────────────────────────────
+    // 合并重复点后若有效点不足 2 个，无法构成任何段
     if (output.points.size() < 2) {
       output.failed_stage = "input_points";
       output.message = "At least two non-duplicate task points are required.";
       return false;
     }
 
+    // 尽早发布 Marker，让操作员在规划期间就能在 RViz 中看到路径点分布
     publishMarkers(output.points, 0, 0, output.frame_id, false);
 
+    // ── Stage 0d：相邻点距离校验 ────────────────────────────────────────────────
+    // parseTaskPoints 已去重，此处是双重保险，防止浮点精度导致的极近点漏过去重逻辑
+    // 极近的两个点会导致焊缝切线方向退化（向量接近零），使 makeTargetPose 产生错误姿态
     for (std::size_t index = 0; index + 1 < output.points.size(); ++index) {
       if (pointDistance(output.points[index].position, output.points[index + 1].position) < kDuplicatePointDistance) {
         output.failed_stage = "input_points";
@@ -618,6 +669,9 @@ private:
       }
     }
 
+    // ── Stage 0e：读取当前机器人状态 ────────────────────────────────────────────
+    // getCurrentState 最多等待 2 秒；若 /joint_states 话题不发布则超时返回 nullptr
+    // update() 强制刷新正运动学缓存（FK），确保后续 getGlobalLinkTransform 正确
     auto current_state = move_group->getCurrentState(2.0);
     if (!current_state) {
       output.failed_stage = "current_state";
@@ -625,8 +679,12 @@ private:
       return false;
     }
     current_state->update();
+    // 记录规划起始状态，用于后续 publishDisplayTrajectory（RViz 可视化需要起点）
     moveit::core::robotStateToRobotStateMsg(*current_state, output.start_state);
 
+    // ── Stage 0f：获取规划组信息 ─────────────────────────────────────────────────
+    // JointModelGroup 描述规划组的关节列表、关节限位、IK 插件等，
+    // 后续 IK 求解、碰撞检测、关节距离计算都依赖它
     const auto robot_model = current_state->getRobotModel();
     const auto* joint_model_group = robot_model->getJointModelGroup(planning_group_);
     if (joint_model_group == nullptr) {
@@ -635,9 +693,16 @@ private:
       return false;
     }
 
+    // ── Stage 1：接近规划 ─────────────────────────────────────────────────────────
+    // 从机器人当前位姿规划到第一焊接点，建立初始 beam。
+    // 这是整个规划链的"入口"：beam 非空才能进入后续的逐段规划循环。
+    // progress 固定为 5%，表示"接近规划开始"
     publish_feedback("planning_approach", 0, 0.05F);
     publishMarkers(output.points, 0, 0, output.frame_id, false);
-    // 规划从当前机器人位姿到第一焊接点的接近轨迹，返回初始 beam
+    // planApproachToFirstPoint 内部会尝试：
+    //   1. 对 approach_roll_samples_ 个 roll 角做姿态规划（快速路径）
+    //   2. 生成大量 IK 候选后做关节规划（精确路径）
+    // 返回的 beam 已按代价排序，最多 approach_beam_width_ 个元素
     auto beam = planApproachToFirstPoint(
       move_group,
       *current_state,
@@ -654,10 +719,16 @@ private:
       }
       return false;
     }
+    // 接近规划成功，更新 Marker（completed=0，active=0 表示"即将开始第一段"）
     publishMarkers(output.points, 0, 0, output.frame_id, false);
 
+    // ── Stage 2：逐段规划主循环 ───────────────────────────────────────────────────
+    // 遍历所有段（共 total_segments = N_points - 1 个），每段结束后 beam 被更新为
+    // 当前段末尾的候选状态集合，传入下一段作为起点
     const std::size_t total_segments = output.points.size() - 1;
     for (std::size_t segment_index = 0; segment_index < total_segments; ++segment_index) {
+      // ── 取消检测 ──────────────────────────────────────────────────────────────
+      // 每段规划前检查一次 Action 取消标志，确保 cancel 响应延迟不超过一段规划时间
       if (is_canceling()) {
         output.failed_stage = "canceled";
         output.message = "Goal canceled during planning.";
@@ -665,20 +736,30 @@ private:
         return false;
       }
 
+      // ── 进度反馈 ──────────────────────────────────────────────────────────────
+      // 总进度区间 [10%, 90%] 平均分配给所有段；接近规划占 5%，最终整理占 10%
       const float progress = static_cast<float>(0.10 + 0.80 * static_cast<double>(segment_index) /
                                                          static_cast<double>(std::max<std::size_t>(1, total_segments)));
       publish_feedback("planning_segment", segment_index, progress);
+      // Marker：completed_segments 个点标绿，当前活跃段标黄
       publishMarkers(output.points, output.completed_segments, segment_index, output.frame_id, false);
 
-      // ── 自由过渡段（linear_to_next = false） ────────────────────────────────
-      // 当前点到下一点允许非直线运动，直接用 OMPL 自由空间规划
+      // ── 分支 A：自由过渡段（linear_to_next = false） ───────────────────────────
+      // 该段的起点（points[segment_index]）到终点（points[segment_index+1]）
+      // 不需要焊接，机器人可以走任意路径。
+      // 典型场景：焊缝之间的空程移动，或工件换面。
+      //
+      // planFreeTransitionToPoint 会：
+      //   1. 调用 generateTransitionCandidates 枚举目标点处的多 roll × 零空间 IK 候选
+      //   2. 对每个候选从对应的 beam 父状态出发调用 OMPL 关节规划
+      //   3. 返回最多 beam_width_ 个成功规划的新 BeamState
       if (!output.points[segment_index].linear_to_next) {
         beam = planFreeTransitionToPoint(
           move_group,
           beam,
           joint_model_group,
           output.points,
-          segment_index + 1,
+          segment_index + 1,   // 目标点索引（下一个点）
           goal.velocity_scale,
           goal.acceleration_scale,
           output.message);
@@ -687,16 +768,28 @@ private:
           output.completed_segments = segment_index;
           return false;
         }
+        // 自由过渡成功，completed_segments 递增，跳过后续的焊接段逻辑
         output.completed_segments = segment_index + 1;
         continue;
       }
 
-      // ── 转角过渡（焊接段方向改变） ────────────────────────────────────────────
-      // 当相邻两段方向不共线时，需要在角点处调整焊枪姿态到下一段所需的方向
+      // ── 分支 B：焊接转角过渡（相邻两段方向改变） ──────────────────────────────
+      // 条件：
+      //   1. 不是第一段（segment_index > 0），即存在"前一段"用于判断方向变化
+      //   2. 前一段（segment_index-1）与当前段（segment_index）方向不共线
+      //      （通过点积 < 0.999 判断，约 2.6° 以上的转角都会触发）
+      //
+      // 转角处焊枪的工具轴方向必须从"上一段的切线方向"切换为"当前段的切线方向"，
+      // 否则焊接段开始时 IK 会找不到连续的解（工具轴突变）。
       if (segment_index > 0 && !segmentsNearlyCollinear(output.points, segment_index - 1, segment_index)) {
         std::vector<BeamState> corner_beam;
         if (enable_in_place_corner_transition_) {
-          // 优先：TCP 固定在角点，姿态在关节零空间内做 SLERP 旋转（无位移，速度最快）
+          // ── 优先策略：原地旋转（In-Place Corner Transition） ──────────────────
+          // TCP 保持在角点位置不动，只通过关节零空间运动旋转焊枪姿态。
+          // 优点：TCP 位移为零，不产生额外的空程；轨迹更短、更平滑。
+          // 局限：依赖机器人在该点有足够的零空间自由度；若 IK 解空间稀疏则失败。
+          // 实现：对"起始姿态 → 目标姿态"做 corner_orientation_steps_ 步 SLERP，
+          //       每步做多次 IK 求解 + Beam Search 剪枝
           corner_beam = planInPlaceCornerTransition(
             beam,
             joint_model_group,
@@ -708,12 +801,16 @@ private:
         }
 
         if (corner_beam.empty()) {
+          // ── 回退策略：自由空间转角规划（Free-Space Corner Transition） ─────────
+          // 原地旋转失败（或被 enable_in_place_corner_transition_ 禁用）时，
+          // 改为用 OMPL 规划从当前 beam 出发、到达角点处目标姿态的自由轨迹。
+          // 优点：成功率高（OMPL 可探索更大的构型空间）；
+          // 缺点：可能产生较大的空程运动，轨迹更长。
           RCLCPP_WARN(
             get_logger(),
             "In-place corner transition failed at segment %zu, trying free-space fallback: %s",
             segment_index,
             output.message.c_str());
-          // 回退：用 OMPL 规划从当前 beam 到下一段起始姿态的自由轨迹
           beam = planCornerTransition(
             move_group,
             beam,
@@ -724,17 +821,30 @@ private:
             goal.acceleration_scale,
             output.message);
         } else {
+          // 原地旋转成功，将结果替换当前 beam
           beam = std::move(corner_beam);
         }
 
+        // 两种策略均失败，当前任务规划中止
         if (beam.empty()) {
           output.failed_stage = "corner_transition";
           output.completed_segments = segment_index;
           return false;
         }
       }
+      // 到此处，beam 已处于"焊枪朝向与当前段切线对齐"的状态，可以开始焊接段规划
 
-      // ── 焊接段（笛卡尔直线，linear_to_next = true） ─────────────────────────
+      // ── 分支 C：焊接直线段（Cartesian Weld Segment） ───────────────────────────
+      // 规划从 points[segment_index] 到 points[segment_index+1] 的笛卡尔直线轨迹。
+      //
+      // planWeldSegment 内部：
+      //   1. 按 cartesian_step_ 将线段等分为 step_count 个插值点
+      //   2. 对每个插值点，基于 beam 中每个候选的当前关节状态做 IK 求解
+      //      （attempt=0 用父状态直接求解保持连续性；attempt>0 在邻域内随机播种）
+      //   3. 每步只保留代价最低的 beam_width_ 个候选（Beam Search 剪枝）
+      //   4. 所有步完成后，为每条存活路径生成 TOTG 时间参数化轨迹
+      //
+      // 若某一步所有候选的 IK 都失败（例如奇异点附近、碰撞区域），整段规划失败
       beam = planWeldSegment(
         beam,
         joint_model_group,
@@ -749,20 +859,27 @@ private:
         return false;
       }
 
+      // 当前段规划成功，更新进度计数器并刷新 Marker
       output.completed_segments = segment_index + 1;
       publishMarkers(
         output.points,
         output.completed_segments,
+        // 最后一段完成后用 noActiveSegment() 表示"无活跃段"，避免 Marker 残留高亮
         segment_index + 1 < total_segments ? segment_index + 1 : noActiveSegment(),
         output.frame_id,
         false);
     }
 
-    // 所有段规划完毕，从最终 beam 中选代价最低的路径输出
+    // ── Stage 3：选出最优路径输出 ─────────────────────────────────────────────────
+    // 经过所有段的规划，beam 中剩余多条完整路径候选（最多 beam_width_ 个）。
+    // 按累计代价升序排列，取代价最低的一条作为最终规划结果。
+    // 代价综合了整条路径的关节位移量、龙门运动量、关节极限裕度和 roll 稳定性，
+    // 代价越低通常意味着关节运动越平滑、越远离关节极限。
     std::sort(beam.begin(), beam.end(), [](const BeamState& lhs, const BeamState& rhs) {
       return lhs.cost < rhs.cost;
     });
 
+    // beam.front() 即代价最低的完整路径；其 trajectories 包含所有段的轨迹（按顺序）
     output.trajectories = beam.front().trajectories;
     output.best_cost = beam.front().cost;
     output.completed_segments = total_segments;
