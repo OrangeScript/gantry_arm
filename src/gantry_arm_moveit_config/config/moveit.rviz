@@ -8,7 +8,7 @@ Panels:
         - /Motion Planning Tasks1
         - /MarkerArray1
       Splitter Ratio: 0.5
-    Tree Height: 140
+    Tree Height: 151
   - Class: rviz_common/Help
     Name: Help
   - Class: rviz_common/Views
@@ -35,10 +35,10 @@ Panels:
         - 136
       solutions_view_columns: ~
       tasks_view_columns:
-        - 439
+        - 412
         - 26
         - 26
-        - 35
+        - 48
   - Class: moveit_task_constructor/Motion Planning Tasks
     Global Settings:
       Task View Settings:
@@ -56,12 +56,15 @@ Panels:
       solutions_splitter:
         - 348
         - 173
-      solutions_view_columns: ~
+      solutions_view_columns:
+        - 36
+        - 54
+        - 227
       tasks_view_columns:
-        - 259
+        - 246
         - 26
         - 26
-        - 35
+        - 48
 Visualization Manager:
   Class: ""
   Displays:
@@ -290,6 +293,8 @@ Visualization Manager:
       Markers:
         All at once?: false
         Value: true
+        ik frame: true
+        target frame: true
       Name: Motion Planning Tasks
       Robot:
         Fixed Robot Color: 150; 50; 150
@@ -375,20 +380,20 @@ Visualization Manager:
       State Display Time: 0.05 s
       Task Solution Topic: /solution
       Tasks:
-        {}
+        hybrid waypoint preview: 0
       Trail Step Size: 1
       Value: true
     - Class: rviz_default_plugins/MarkerArray
       Enabled: true
       Name: MarkerArray
       Namespaces:
-        {}
+        hybrid_waypoints: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /hybrid_weld_markers
+        Value: /hybrid_waypoint_markers
       Value: true
   Enabled: true
   Global Options:
@@ -408,25 +413,25 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 15.182103157043457
+      Distance: 6.426909446716309
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: -0.775393545627594
-        Y: 0.4331270456314087
-        Z: 1.0267843008041382
+        X: -0.6029611229896545
+        Y: 0.22238464653491974
+        Z: 1.1750329732894897
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.3499995172023773
+      Pitch: 0.2549995183944702
       Target Frame: base_link
       Value: Orbit (rviz_default_plugins)
-      Yaw: 0.772002100944519
+      Yaw: 0.992002010345459
     Saved: ~
 Window Geometry:
   Displays:
@@ -444,9 +449,9 @@ Window Geometry:
     collapsed: false
   MotionPlanning - Trajectory Slider:
     collapsed: false
-  QMainWindow State: 000000ff00000000fd00000002000000000000029c000003d0fc0200000008fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000003f00fffffffb000000100044006900730070006c006100790073010000003b000000c7000000c700fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e00670100000108000001740000016900fffffffb0000000800480065006c0070000000029a0000006e0000006e00fffffffb0000000a005600690065007700730100000282000000a0000000a000fffffffb000000120020002d00200053006c00690064006500720000000000ffffffff0000000000000000fb0000002a004d006f00740069006f006e00200050006c0061006e006e0069006e00670020005400610073006b00730100000328000000e3000000e300fffffffb0000003c004d006f00740069006f006e00200050006c0061006e006e0069006e00670020005400610073006b00730020002d00200053006c00690064006500720000000000ffffffff0000003f00ffffff000000010000020d000003d0fc0200000001fb0000002a004d006f00740069006f006e00200050006c0061006e006e0069006e00670020005400610073006b0073010000003b000003d0000000e300ffffff000002bf000003d000000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd00000002000000000000029c000003d0fc0200000008fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000003f00fffffffb000000100044006900730070006c006100790073010000003b000000d2000000c700fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e00670100000113000001690000016900fffffffb0000000800480065006c0070000000029a0000006e0000006e00fffffffb0000000a005600690065007700730100000282000000a0000000a000fffffffb000000120020002d00200053006c00690064006500720000000000ffffffff0000000000000000fb0000002a004d006f00740069006f006e00200050006c0061006e006e0069006e00670020005400610073006b00730100000328000000e3000000e300fffffffb0000003c004d006f00740069006f006e00200050006c0061006e006e0069006e00670020005400610073006b00730020002d00200053006c00690064006500720000000000ffffffff0000003f00ffffff000000010000020d000003d0fc0200000001fb0000002a004d006f00740069006f006e00200050006c0061006e006e0069006e00670020005400610073006b0073010000003b000003d0000000e300ffffff000002bf000003d000000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Views:
     collapsed: false
   Width: 1908
-  X: -32
-  Y: -32
+  X: 0
+  Y: 0

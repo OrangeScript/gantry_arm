@@ -13,6 +13,12 @@
 #include <proj/trajectory_assembler.hpp>
 #include <proj/weld_pose_sampler.hpp>
 
+#if PROJ_HAS_DESCARTES_LIGHT
+#include <descartes_light/core/edge_evaluator.h>
+#include <descartes_light/core/waypoint_sampler.h>
+#include <descartes_light/solvers/ladder_graph/ladder_graph_solver.h>
+#endif
+
 namespace proj
 {
 namespace
@@ -349,6 +355,166 @@ void prependSeedCandidateIfUseful(std::vector<IKCandidate>& candidates,
   seed_candidate.pose_index = 0;
   candidates.insert(candidates.begin(), seed_candidate);
 }
+
+#if PROJ_HAS_DESCARTES_LIGHT
+class DescartesCandidateState : public descartes_light::State<double>
+{
+public:
+  DescartesCandidateState(const IKCandidate* source_candidate,
+                          std::size_t source_layer,
+                          std::size_t source_candidate_index,
+                          const moveit::core::JointModelGroup* joint_model_group)
+    : candidate(source_candidate)
+    , layer_index(source_layer)
+    , candidate_index(source_candidate_index)
+  {
+    std::vector<double> group_values;
+    candidate->state.copyJointGroupPositions(joint_model_group, group_values);
+    values.resize(static_cast<Eigen::Index>(group_values.size()));
+    for (std::size_t index = 0; index < group_values.size(); ++index) {
+      values(static_cast<Eigen::Index>(index)) = group_values[index];
+    }
+  }
+
+  const IKCandidate* candidate{ nullptr };
+  std::size_t layer_index{ 0 };
+  std::size_t candidate_index{ 0 };
+};
+
+class CandidateWaypointSampler : public descartes_light::WaypointSampler<double>
+{
+public:
+  CandidateWaypointSampler(const std::vector<IKCandidate>& layer,
+                           std::size_t layer_index,
+                           const moveit::core::JointModelGroup* joint_model_group)
+  {
+    samples_.reserve(layer.size());
+    for (std::size_t candidate_index = 0; candidate_index < layer.size(); ++candidate_index) {
+      const auto state =
+        std::make_shared<DescartesCandidateState>(&layer[candidate_index], layer_index, candidate_index, joint_model_group);
+      samples_.emplace_back(state, layer[candidate_index].score);
+    }
+  }
+
+  std::vector<descartes_light::StateSample<double>> sample() const override
+  {
+    return samples_;
+  }
+
+private:
+  std::vector<descartes_light::StateSample<double>> samples_;
+};
+
+class CandidateEdgeEvaluator : public descartes_light::EdgeEvaluator<double>
+{
+public:
+  CandidateEdgeEvaluator(const WeldPlannerConfig& config,
+                         const std::vector<WeldSample>& samples,
+                         const StateValidityChecker& validity_checker,
+                         const moveit::core::JointModelGroup* joint_model_group)
+    : config_(config)
+    , samples_(samples)
+    , validity_checker_(validity_checker)
+    , joint_model_group_(joint_model_group)
+  {
+  }
+
+  std::pair<bool, double> evaluate(const descartes_light::State<double>& start,
+                                   const descartes_light::State<double>& end) const override
+  {
+    const auto* from = dynamic_cast<const DescartesCandidateState*>(&start);
+    const auto* to = dynamic_cast<const DescartesCandidateState*>(&end);
+    if (from == nullptr || to == nullptr || from->candidate == nullptr || to->candidate == nullptr ||
+        to->layer_index == 0 || to->layer_index >= samples_.size() || joint_model_group_ == nullptr) {
+      return { false, 0.0 };
+    }
+
+    const auto& sample = samples_[to->layer_index];
+    if (!validity_checker_.validateEdge(*from->candidate, *to->candidate, sample.segment_start, sample.segment_end)) {
+      return { false, 0.0 };
+    }
+
+    return {
+      true,
+      from->candidate->state.distance(to->candidate->state, joint_model_group_) * config_.joint_distance_weight
+    };
+  }
+
+private:
+  const WeldPlannerConfig& config_;
+  const std::vector<WeldSample>& samples_;
+  const StateValidityChecker& validity_checker_;
+  const moveit::core::JointModelGroup* joint_model_group_;
+};
+
+LayeredGraphResult solveWithDescartesLight(const WeldPlannerConfig& config,
+                                           const std::vector<std::vector<IKCandidate>>& layers,
+                                           const std::vector<WeldSample>& samples,
+                                           const StateValidityChecker& validity_checker,
+                                           const moveit::core::JointModelGroup* joint_model_group)
+{
+  LayeredGraphResult result;
+  result.candidate_counts.reserve(layers.size());
+  for (const auto& layer : layers) {
+    result.candidate_counts.push_back(layer.size());
+  }
+
+  if (layers.empty() || samples.size() != layers.size() || joint_model_group == nullptr) {
+    result.failure_reason = "Descartes Light input is empty or inconsistent.";
+    return result;
+  }
+
+  std::vector<descartes_light::WaypointSamplerD::ConstPtr> samplers;
+  samplers.reserve(layers.size());
+  for (std::size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
+    if (layers[layer_index].empty()) {
+      result.failure_reason = "No IK candidates at TCP sample layer " + std::to_string(layer_index) + ".";
+      return result;
+    }
+    samplers.push_back(std::make_shared<CandidateWaypointSampler>(layers[layer_index], layer_index, joint_model_group));
+  }
+
+  auto edge_evaluator =
+    std::make_shared<CandidateEdgeEvaluator>(config, samples, validity_checker, joint_model_group);
+  descartes_light::LadderGraphSolverD solver(std::max(1, config.descartes_threads));
+  const auto build_status = solver.build(samplers, { edge_evaluator }, {});
+  if (!build_status) {
+    std::ostringstream stream;
+    stream << "Descartes Light graph build failed";
+    if (!build_status.failed_vertices.empty()) {
+      stream << "; failed_vertices=[" << joinSizeList(build_status.failed_vertices) << "]";
+    }
+    if (!build_status.failed_edges.empty()) {
+      stream << "; failed_edges=[" << joinSizeList(build_status.failed_edges) << "]";
+    }
+    result.failure_reason = stream.str();
+    return result;
+  }
+
+  try {
+    const auto search_result = solver.search();
+    result.chain.reserve(search_result.trajectory.size());
+    for (const auto& state : search_result.trajectory) {
+      const auto candidate_state = std::dynamic_pointer_cast<const DescartesCandidateState>(state);
+      if (candidate_state == nullptr || candidate_state->candidate == nullptr) {
+        result.failure_reason = "Descartes Light returned a state without candidate metadata.";
+        result.chain.clear();
+        return result;
+      }
+      result.chain.push_back(*candidate_state->candidate);
+    }
+  } catch (const std::exception& exception) {
+    result.failure_reason = std::string("Descartes Light search failed: ") + exception.what();
+    return result;
+  }
+
+  result.success = !result.chain.empty();
+  if (!result.success) {
+    result.failure_reason = "Descartes Light returned an empty path.";
+  }
+  return result;
+}
+#endif
 }  // namespace
 
 std::string PlanReport::toString() const
@@ -406,6 +572,25 @@ WeldPlanResult WeldStrategyPlanner::planHybridTask(
     return sequence_result;
   }
   best_result.report = sequence_result.report;
+
+  if (config_.enable_graph_first_strategy) {
+    WeldPlanResult graph_first_result;
+    moveit::core::robotStateToRobotStateMsg(start_state, graph_first_result.start_state);
+    if (tryGraphFirstThenApproach(points, start_state, planning_scene, move_group, graph_first_result)) {
+      return graph_first_result;
+    }
+    best_result.report = graph_first_result.report;
+  }
+
+  if (!config_.enable_slow_ompl_fallback) {
+    if (best_result.report.strategy.empty()) {
+      best_result.report.strategy = "graph_first";
+    }
+    if (best_result.report.failure_reason.empty()) {
+      best_result.report.failure_reason = "Fast graph-first strategy failed and slow OMPL fallback is disabled.";
+    }
+    return best_result;
+  }
 
   PlanReport approach_report;
   approach_report.strategy = "free-space approach";
@@ -468,12 +653,14 @@ WeldPlanResult WeldStrategyPlanner::planHybridTask(
     return best_result;
   }
 
-  WeldPlanResult segmented;
-  moveit::core::robotStateToRobotStateMsg(start_state, segmented.start_state);
-  if (trySegmentedReapproach(points, start_state, planning_scene, move_group, segmented)) {
-    segmented.report.success = true;
-    segmented.success = true;
-    return segmented;
+  if (config_.enable_segmented_fallback) {
+    WeldPlanResult segmented;
+    moveit::core::robotStateToRobotStateMsg(start_state, segmented.start_state);
+    if (trySegmentedReapproach(points, start_state, planning_scene, move_group, segmented)) {
+      segmented.report.success = true;
+      segmented.success = true;
+      return segmented;
+    }
   }
 
   if (best_result.report.failure_reason.empty()) {
@@ -731,6 +918,108 @@ bool WeldStrategyPlanner::planFreeMoveToPose(
   return false;
 }
 
+bool WeldStrategyPlanner::tryGraphFirstThenApproach(
+  const std::vector<geometry_msgs::msg::Point>& points,
+  const moveit::core::RobotState& start_state,
+  const planning_scene::PlanningSceneConstPtr& planning_scene,
+  const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
+  WeldPlanResult& result) const
+{
+#if PROJ_HAS_DESCARTES_LIGHT
+  const bool using_descartes = config_.enable_descartes_light;
+#else
+  const bool using_descartes = false;
+#endif
+  result.report.strategy = using_descartes ? "Descartes Light graph-first" : "Internal graph-first";
+
+  if (move_group == nullptr || planning_scene == nullptr || joint_model_group_ == nullptr) {
+    result.report.failure_reason = "MoveGroup, PlanningScene, or JointModelGroup is not ready.";
+    return false;
+  }
+
+  WeldPoseSampler sampler(config_);
+  const auto samples = sampler.buildSamples(points);
+  if (samples.empty()) {
+    result.report.failure_reason = "No TCP samples could be built from weld points.";
+    return false;
+  }
+
+  IKCandidateGenerator ik_generator(config_, planning_scene, joint_model_group_);
+  StateValidityChecker validity_checker(config_, planning_scene, joint_model_group_);
+  std::vector<std::vector<IKCandidate>> layers;
+  layers.reserve(samples.size());
+
+  moveit::core::RobotState seed_state(start_state);
+  for (std::size_t layer_index = 0; layer_index < samples.size(); ++layer_index) {
+    const auto pose_candidates = sampler.generatePoseCandidates(samples[layer_index]);
+    auto candidates = ik_generator.generateIKCandidates(pose_candidates, seed_state, layer_index);
+    if (layer_index == 0) {
+      prependSeedCandidateIfUseful(candidates, start_state, samples.front(), config_, validity_checker);
+    }
+    if (candidates.empty()) {
+      result.report.failed_segment = samples[layer_index].source_segment;
+      result.report.failure_reason = "No valid IK candidates at TCP layer " + std::to_string(layer_index) + ".";
+      result.report.candidate_counts.push_back(0);
+      return false;
+    }
+
+    seed_state = candidates.front().state;
+    result.report.candidate_counts.push_back(candidates.size());
+    layers.push_back(std::move(candidates));
+  }
+
+  LayeredGraphResult graph_result;
+#if PROJ_HAS_DESCARTES_LIGHT
+  if (config_.enable_descartes_light) {
+    graph_result = solveWithDescartesLight(config_, layers, samples, validity_checker, joint_model_group_);
+  } else
+#endif
+  {
+    LayeredGraphPlanner graph_planner(config_);
+    graph_result = graph_planner.solveLayeredGraph(layers, samples, validity_checker);
+  }
+
+  result.report.candidate_counts = graph_result.candidate_counts;
+  if (!graph_result.success || graph_result.chain.empty()) {
+    result.report.failure_reason = graph_result.failure_reason;
+    return false;
+  }
+
+  TrajectoryAssembler assembler(config_, robot_model_);
+  auto weld_trajectory = assembler.assembleRobotTrajectory(graph_result.chain);
+  if (!assembler.validateFinalTrajectory(weld_trajectory)) {
+    result.report.failure_reason = "Graph-first strategy produced an empty weld trajectory.";
+    return false;
+  }
+
+  std::string validation_failure;
+  if (!validateRobotTrajectory(
+        weld_trajectory,
+        graph_result.chain.front().state,
+        planning_scene,
+        joint_model_group_,
+        config_,
+        nullptr,
+        nullptr,
+        &validation_failure)) {
+    result.report.failure_reason = "Graph-first weld trajectory is invalid: " + validation_failure + ".";
+    return false;
+  }
+
+  result.trajectories = { std::move(weld_trajectory) };
+  if (!prependApproach(start_state, graph_result.chain.front().state, move_group, result, result.report)) {
+    if (result.report.failure_reason.empty()) {
+      result.report.failure_reason = "Graph-first path found a weld chain, but the single free-space approach failed.";
+    }
+    return false;
+  }
+
+  result.report.success = true;
+  result.report.failure_reason.clear();
+  result.success = true;
+  return true;
+}
+
 bool WeldStrategyPlanner::tryPilzSequenceLIN(const std::vector<geometry_msgs::msg::Point>&,
                                              const moveit::core::RobotState&,
                                              const planning_scene::PlanningSceneConstPtr&,
@@ -921,7 +1210,12 @@ bool WeldStrategyPlanner::tryLayeredGraphContinuous(const std::vector<geometry_m
                                                     const planning_scene::PlanningSceneConstPtr& planning_scene,
                                                     WeldPlanResult& result) const
 {
-  result.report.strategy = "Layered graph continuous";
+#if PROJ_HAS_DESCARTES_LIGHT
+  const bool using_descartes = config_.enable_descartes_light;
+#else
+  const bool using_descartes = false;
+#endif
+  result.report.strategy = using_descartes ? "Descartes Light continuous graph" : "Layered graph continuous";
   WeldPoseSampler sampler(config_);
   const auto samples = sampler.buildSamples(points);
   if (samples.empty()) {
@@ -953,8 +1247,16 @@ bool WeldStrategyPlanner::tryLayeredGraphContinuous(const std::vector<geometry_m
     layers.push_back(std::move(candidates));
   }
 
-  LayeredGraphPlanner graph_planner(config_);
-  const auto graph_result = graph_planner.solveLayeredGraph(layers, samples, validity_checker);
+  LayeredGraphResult graph_result;
+#if PROJ_HAS_DESCARTES_LIGHT
+  if (config_.enable_descartes_light) {
+    graph_result = solveWithDescartesLight(config_, layers, samples, validity_checker, joint_model_group_);
+  } else
+#endif
+  {
+    LayeredGraphPlanner graph_planner(config_);
+    graph_result = graph_planner.solveLayeredGraph(layers, samples, validity_checker);
+  }
   result.report.candidate_counts = graph_result.candidate_counts;
   if (!graph_result.success) {
     result.report.failure_reason = graph_result.failure_reason;

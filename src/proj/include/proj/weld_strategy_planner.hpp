@@ -54,6 +54,11 @@ struct WeldPlannerConfig
   int max_approach_attempts{ 48 };
   double approach_position_tolerance{ 0.01 };
   double approach_orientation_tolerance{ 0.12 };
+  bool enable_graph_first_strategy{ true };
+  bool enable_descartes_light{ true };
+  bool enable_slow_ompl_fallback{ false };
+  bool enable_segmented_fallback{ false };
+  int descartes_threads{ 2 };
 };
 
 struct WeldSample
@@ -160,6 +165,12 @@ public:
                               const planning_scene::PlanningSceneConstPtr& planning_scene,
                               const std::shared_ptr<moveit::planning_interface::MoveGroupInterface>& move_group,
                               WeldPlanResult& result) const;
+  bool tryGraphFirstThenApproach(
+    const std::vector<geometry_msgs::msg::Point>& points,
+    const moveit::core::RobotState& start_state,
+    const planning_scene::PlanningSceneConstPtr& planning_scene,
+    const std::shared_ptr<moveit::planning_interface::MoveGroupInterface>& move_group,
+    WeldPlanResult& result) const;
 
 private:
   std::vector<ApproachPlan> planApproachesToFirstPoint(

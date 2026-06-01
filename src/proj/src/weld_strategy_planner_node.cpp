@@ -137,6 +137,14 @@ public:
       declareOrGet<double>(*this, "approach_position_tolerance", config_.approach_position_tolerance);
     config_.approach_orientation_tolerance =
       declareOrGet<double>(*this, "approach_orientation_tolerance", config_.approach_orientation_tolerance);
+    config_.enable_graph_first_strategy =
+      declareOrGet<bool>(*this, "enable_graph_first_strategy", config_.enable_graph_first_strategy);
+    config_.enable_descartes_light = declareOrGet<bool>(*this, "enable_descartes_light", config_.enable_descartes_light);
+    config_.enable_slow_ompl_fallback =
+      declareOrGet<bool>(*this, "enable_slow_ompl_fallback", config_.enable_slow_ompl_fallback);
+    config_.enable_segmented_fallback =
+      declareOrGet<bool>(*this, "enable_segmented_fallback", config_.enable_segmented_fallback);
+    config_.descartes_threads = declareOrGet<int>(*this, "descartes_threads", config_.descartes_threads);
 
     display_trajectory_pub_ = create_publisher<moveit_msgs::msg::DisplayTrajectory>(output_trajectory_topic_, 10);
     marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
@@ -306,7 +314,22 @@ private:
     proj::WeldStrategyPlanner planner(config_, robot_model, joint_model_group);
 
     publish_feedback("strategy_search", 0, 0.08F);
+    const auto strategy_start_time = std::chrono::steady_clock::now();
+    RCLCPP_INFO(
+      get_logger(),
+      "Weld strategy search started: segments=%zu graph_first=%s descartes_light=%s slow_ompl_fallback=%s",
+      total_segments,
+      config_.enable_graph_first_strategy ? "true" : "false",
+      config_.enable_descartes_light ? "true" : "false",
+      config_.enable_slow_ompl_fallback ? "true" : "false");
     auto plan_result = planner.planHybridTask(points, *current_state, planning_scene, move_group);
+    const auto strategy_seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - strategy_start_time).count();
+    RCLCPP_INFO(
+      get_logger(),
+      "Weld strategy search finished in %.3fs: %s",
+      strategy_seconds,
+      plan_result.report.toString().c_str());
     publishDisplayTrajectory(plan_result.start_state, plan_result.trajectories);
 
     const std::size_t completed_segments = plan_result.report.success ?
@@ -321,6 +344,7 @@ private:
       plan_result.report.segmented_breakpoints);
 
     if (!plan_result.report.success) {
+      publish_feedback("failed", completed_segments, 1.0F);
       finish(
         goal_handle,
         result,

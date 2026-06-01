@@ -23,6 +23,7 @@ find_package(Eigen3 REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(proj_interfaces REQUIRED)
 find_package(visualization_msgs REQUIRED)
+find_package(descartes_light QUIET COMPONENTS core)
 
 add_library(weld_strategy_planner_core
   src/weld_strategy_planner.cpp
@@ -42,6 +43,12 @@ ament_target_dependencies(
   moveit_msgs
   moveit_ros_planning_interface
 )
+if(descartes_light_FOUND)
+  target_compile_definitions(weld_strategy_planner_core PRIVATE PROJ_HAS_DESCARTES_LIGHT=1)
+  target_link_libraries(weld_strategy_planner_core descartes::descartes_light)
+else()
+  target_compile_definitions(weld_strategy_planner_core PRIVATE PROJ_HAS_DESCARTES_LIGHT=0)
+endif()
 
 add_executable(add_stl_node src/add_stl_node.cpp)
 add_executable(waypoint_pub_node src/waypoint_pub_node.cpp)
