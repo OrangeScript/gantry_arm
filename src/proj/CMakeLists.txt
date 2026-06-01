@@ -23,12 +23,35 @@ find_package(Eigen3 REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(proj_interfaces REQUIRED)
 find_package(visualization_msgs REQUIRED)
+
+add_library(weld_strategy_planner_core
+  src/weld_strategy_planner.cpp
+  src/weld_pose_sampler.cpp
+  src/ik_candidate_generator.cpp
+  src/layered_graph_planner.cpp
+  src/trajectory_assembler.cpp
+)
+target_include_directories(weld_strategy_planner_core PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+)
+ament_target_dependencies(
+  weld_strategy_planner_core
+  geometry_msgs
+  moveit_core
+  moveit_msgs
+  moveit_ros_planning_interface
+)
+
 add_executable(add_stl_node src/add_stl_node.cpp)
 add_executable(waypoint_pub_node src/waypoint_pub_node.cpp)
 add_executable(mtc_linear_waypoint_node src/mtc_linear_waypoint_node.cpp)
 add_executable(hybrid_waypoint_executor_node src/hybrid_waypoint_executor_node.cpp)
 add_executable(orientation_space_sampler_node src/orientation_space_sampler_node.cpp)
 add_executable(hybrid_weld_task_server_node src/hybrid_weld_task_server_node.cpp)
+add_executable(weld_strategy_planner_node src/weld_strategy_planner_node.cpp)
+target_include_directories(weld_strategy_planner_node PRIVATE include)
+target_link_libraries(weld_strategy_planner_node weld_strategy_planner_core)
 
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/test_planner.cpp)
   add_executable(test_planner src/test_planner.cpp)
@@ -117,8 +140,34 @@ ament_target_dependencies(
   tf2_geometry_msgs
   visualization_msgs
 )
+ament_target_dependencies(
+  weld_strategy_planner_node
+  rclcpp
+  rclcpp_action
+  geometry_msgs
+  moveit_core
+  moveit_msgs
+  moveit_ros_planning_interface
+  proj_interfaces
+  tf2
+  tf2_ros
+  tf2_geometry_msgs
+  visualization_msgs
+)
 
 install(DIRECTORY meshes DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY include/
+  DESTINATION include
+)
+install(DIRECTORY config
+  DESTINATION share/${PROJECT_NAME}
+)
+install(TARGETS weld_strategy_planner_core
+  EXPORT export_weld_strategy_planner_core
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
+)
 install(TARGETS
   add_stl_node
   DESTINATION lib/${PROJECT_NAME}
@@ -143,6 +192,10 @@ install(TARGETS
   hybrid_weld_task_server_node
   DESTINATION lib/${PROJECT_NAME}
 )
+install(TARGETS
+  weld_strategy_planner_node
+  DESTINATION lib/${PROJECT_NAME}
+)
 
 if(TARGET test_planner)
   install(TARGETS
@@ -165,6 +218,8 @@ endif()
 install(DIRECTORY launch
   DESTINATION share/${PROJECT_NAME}
 )
+ament_export_include_directories(include)
+ament_export_targets(export_weld_strategy_planner_core HAS_LIBRARY_TARGET)
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights

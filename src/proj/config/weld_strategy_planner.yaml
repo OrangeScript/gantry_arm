@@ -1,0 +1,38 @@
+weld_strategy_planner_node:
+  ros__parameters:
+    end_effector_link: eef
+    base_frame: world
+    action_name: execute_weld_strategy_task
+    output_trajectory_topic: /display_planned_path
+    output_marker_topic: /hybrid_weld_markers
+    tf_timeout_seconds: 0.25
+
+    tcp_sample_step: 0.02
+    ik_timeout: 0.05
+    max_candidates_per_layer: 12
+    ik_attempts_per_pose: 3
+    random_seed_distance: 0.8
+
+    roll_samples: [0.0, 0.78539816339, -0.78539816339, 1.57079632679, -1.57079632679, 2.35619449019, -2.35619449019, 3.14159265359]
+    work_angle_samples: [0.0, 0.1745329252, -0.1745329252]
+    travel_angle_samples: [0.0, 0.1745329252, -0.1745329252]
+    stickout_samples: [0.0]
+    orientation_reference_axis: [0.0, 0.0, -1.0]
+    tool_rpy_offset: [0.0, 0.0, 0.0]
+
+    max_joint_interpolation_step: 0.08
+    max_tcp_line_error: 0.012
+    max_orientation_error: 0.45
+    max_edge_joint_distance: 1.8
+
+    joint_distance_weight: 1.0
+    pose_preference_weight: 0.2
+    joint_limit_weight: 0.05
+
+    fallback_retreat_distance: 0.08
+    approach_planning_time: 2.0
+    transfer_planning_time: 2.0
+    max_approach_targets: 6
+    max_approach_attempts: 48
+    approach_position_tolerance: 0.01
+    approach_orientation_tolerance: 0.12
