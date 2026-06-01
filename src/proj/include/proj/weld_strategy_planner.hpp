@@ -170,11 +170,13 @@ private:
     PlanReport* report) const;
   bool planFreeMoveToState(const moveit::core::RobotState& start_state,
                            const moveit::core::RobotState& target_state,
+                           const planning_scene::PlanningSceneConstPtr& planning_scene,
                            const std::shared_ptr<moveit::planning_interface::MoveGroupInterface>& move_group,
                            moveit_msgs::msg::RobotTrajectory& trajectory,
                            moveit::core::RobotState& end_state) const;
   bool planFreeMoveToPose(const moveit::core::RobotState& start_state,
                           const geometry_msgs::msg::Pose& target_pose,
+                          const planning_scene::PlanningSceneConstPtr& planning_scene,
                           const std::shared_ptr<moveit::planning_interface::MoveGroupInterface>& move_group,
                           moveit_msgs::msg::RobotTrajectory& trajectory,
                           moveit::core::RobotState& end_state) const;
@@ -191,6 +193,7 @@ private:
                                    const moveit::core::RobotState& fallback_state,
                                    moveit::core::RobotState& output_state) const;
   bool tryPlanRetreat(const moveit::core::RobotState& start_state,
+                      const planning_scene::PlanningSceneConstPtr& planning_scene,
                       const std::shared_ptr<moveit::planning_interface::MoveGroupInterface>& move_group,
                       moveit_msgs::msg::RobotTrajectory& retreat_trajectory,
                       moveit::core::RobotState& retreat_state) const;

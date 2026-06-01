@@ -151,6 +151,161 @@ bool poseIsClose(const geometry_msgs::msg::Pose& lhs,
          quaternionDistance(lhs, rhs) <= orientation_tolerance;
 }
 
+Eigen::Vector3d pointToEigen(const geometry_msgs::msg::Point& point)
+{
+  return Eigen::Vector3d(point.x, point.y, point.z);
+}
+
+Eigen::Vector3d posePosition(const geometry_msgs::msg::Pose& pose)
+{
+  return Eigen::Vector3d(pose.position.x, pose.position.y, pose.position.z);
+}
+
+double pointLineError(const Eigen::Vector3d& point,
+                      const Eigen::Vector3d& line_start,
+                      const Eigen::Vector3d& line_end)
+{
+  const Eigen::Vector3d segment = line_end - line_start;
+  const double length_squared = segment.squaredNorm();
+  if (length_squared < 1e-12) {
+    return (point - line_start).norm();
+  }
+
+  const double t = std::clamp((point - line_start).dot(segment) / length_squared, 0.0, 1.0);
+  return (point - (line_start + t * segment)).norm();
+}
+
+bool setTrajectoryPointState(const moveit_msgs::msg::RobotTrajectory& trajectory,
+                             std::size_t point_index,
+                             const moveit::core::RobotState& fallback_state,
+                             moveit::core::RobotState& output_state)
+{
+  if (point_index >= trajectory.joint_trajectory.points.size()) {
+    return false;
+  }
+
+  const auto& joint_names = trajectory.joint_trajectory.joint_names;
+  const auto& point = trajectory.joint_trajectory.points[point_index];
+  if (joint_names.size() != point.positions.size()) {
+    return false;
+  }
+
+  output_state = fallback_state;
+  for (std::size_t index = 0; index < joint_names.size(); ++index) {
+    output_state.setVariablePosition(joint_names[index], point.positions[index]);
+  }
+  output_state.update();
+  return true;
+}
+
+bool validateStateCollisionFree(const moveit::core::RobotState& state,
+                                const planning_scene::PlanningSceneConstPtr& planning_scene,
+                                const moveit::core::JointModelGroup* joint_model_group)
+{
+  if (planning_scene == nullptr || joint_model_group == nullptr) {
+    return false;
+  }
+
+  return state.satisfiesBounds(joint_model_group) &&
+         !planning_scene->isStateColliding(state, joint_model_group->getName(), false);
+}
+
+bool validateRobotTrajectory(const moveit_msgs::msg::RobotTrajectory& trajectory,
+                             const moveit::core::RobotState& start_state,
+                             const planning_scene::PlanningSceneConstPtr& planning_scene,
+                             const moveit::core::JointModelGroup* joint_model_group,
+                             const WeldPlannerConfig& config,
+                             const geometry_msgs::msg::Point* weld_line_start,
+                             const geometry_msgs::msg::Point* weld_line_end,
+                             std::string* failure_reason)
+{
+  if (trajectory.joint_trajectory.points.empty()) {
+    if (failure_reason != nullptr) {
+      *failure_reason = "trajectory is empty";
+    }
+    return false;
+  }
+
+  if (!validateStateCollisionFree(start_state, planning_scene, joint_model_group)) {
+    if (failure_reason != nullptr) {
+      *failure_reason = "start state is in collision or violates bounds";
+    }
+    return false;
+  }
+
+  const bool enforce_tcp_line = weld_line_start != nullptr && weld_line_end != nullptr;
+  const Eigen::Vector3d line_start = enforce_tcp_line ? pointToEigen(*weld_line_start) : Eigen::Vector3d::Zero();
+  const Eigen::Vector3d line_end = enforce_tcp_line ? pointToEigen(*weld_line_end) : Eigen::Vector3d::Zero();
+
+  moveit::core::RobotState previous_state(start_state);
+  std::vector<double> previous_values;
+  previous_state.copyJointGroupPositions(joint_model_group, previous_values);
+
+  for (std::size_t point_index = 0; point_index < trajectory.joint_trajectory.points.size(); ++point_index) {
+    moveit::core::RobotState target_state(start_state);
+    if (!setTrajectoryPointState(trajectory, point_index, start_state, target_state)) {
+      if (failure_reason != nullptr) {
+        *failure_reason = "trajectory point has inconsistent joint names/positions";
+      }
+      return false;
+    }
+
+    std::vector<double> target_values;
+    target_state.copyJointGroupPositions(joint_model_group, target_values);
+    if (target_values.size() != previous_values.size()) {
+      if (failure_reason != nullptr) {
+        *failure_reason = "trajectory point does not cover the planning group consistently";
+      }
+      return false;
+    }
+
+    const double joint_distance = previous_state.distance(target_state, joint_model_group);
+    const std::size_t interpolation_steps = static_cast<std::size_t>(
+      std::max(1.0, std::ceil(joint_distance / std::max(0.01, config.max_joint_interpolation_step))));
+
+    for (std::size_t step = 1; step <= interpolation_steps; ++step) {
+      const double t = static_cast<double>(step) / static_cast<double>(interpolation_steps);
+      std::vector<double> values(previous_values.size(), 0.0);
+      for (std::size_t index = 0; index < values.size(); ++index) {
+        values[index] = previous_values[index] + (target_values[index] - previous_values[index]) * t;
+      }
+
+      moveit::core::RobotState checked_state(previous_state);
+      checked_state.setJointGroupPositions(joint_model_group, values);
+      checked_state.update();
+
+      if (!validateStateCollisionFree(checked_state, planning_scene, joint_model_group)) {
+        if (failure_reason != nullptr) {
+          std::ostringstream stream;
+          stream << "collision/bounds failure between trajectory point " << point_index
+                 << " and interpolation step " << step << "/" << interpolation_steps;
+          *failure_reason = stream.str();
+        }
+        return false;
+      }
+
+      if (enforce_tcp_line) {
+        const auto actual_pose = poseFromTransform(checked_state.getGlobalLinkTransform(config.end_effector_link));
+        const double tcp_error = pointLineError(posePosition(actual_pose), line_start, line_end);
+        if (tcp_error > config.max_tcp_line_error) {
+          if (failure_reason != nullptr) {
+            std::ostringstream stream;
+            stream << "TCP line error " << tcp_error << " exceeds " << config.max_tcp_line_error
+                   << " near trajectory point " << point_index;
+            *failure_reason = stream.str();
+          }
+          return false;
+        }
+      }
+    }
+
+    previous_state = target_state;
+    previous_values = std::move(target_values);
+  }
+
+  return true;
+}
+
 bool stateAtFirstSample(const moveit::core::RobotState& state,
                         const WeldSample& sample,
                         const WeldPlannerConfig& config)
@@ -376,7 +531,7 @@ std::vector<ApproachPlan> WeldStrategyPlanner::planApproachesToFirstPoint(
     moveit_msgs::msg::RobotTrajectory trajectory;
     moveit::core::RobotState end_state(start_state);
     ++ik_plan_attempts;
-    if (!planFreeMoveToState(start_state, ik_candidate.state, move_group, trajectory, end_state)) {
+    if (!planFreeMoveToState(start_state, ik_candidate.state, planning_scene, move_group, trajectory, end_state)) {
       continue;
     }
 
@@ -403,7 +558,7 @@ std::vector<ApproachPlan> WeldStrategyPlanner::planApproachesToFirstPoint(
     moveit_msgs::msg::RobotTrajectory trajectory;
     moveit::core::RobotState end_state(start_state);
     ++pose_plan_attempts;
-    if (!planFreeMoveToPose(start_state, pose_candidate.pose, move_group, trajectory, end_state)) {
+    if (!planFreeMoveToPose(start_state, pose_candidate.pose, planning_scene, move_group, trajectory, end_state)) {
       continue;
     }
 
@@ -449,11 +604,12 @@ std::vector<ApproachPlan> WeldStrategyPlanner::planApproachesToFirstPoint(
 bool WeldStrategyPlanner::planFreeMoveToState(
   const moveit::core::RobotState& start_state,
   const moveit::core::RobotState& target_state,
+  const planning_scene::PlanningSceneConstPtr& planning_scene,
   const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
   moveit_msgs::msg::RobotTrajectory& trajectory,
   moveit::core::RobotState& end_state) const
 {
-  if (move_group == nullptr || joint_model_group_ == nullptr) {
+  if (move_group == nullptr || joint_model_group_ == nullptr || planning_scene == nullptr) {
     return false;
   }
 
@@ -485,6 +641,19 @@ bool WeldStrategyPlanner::planFreeMoveToState(
         continue;
       }
 
+      std::string validation_failure;
+      if (!validateRobotTrajectory(
+            plan.trajectory,
+            start_state,
+            planning_scene,
+            joint_model_group_,
+            config_,
+            nullptr,
+            nullptr,
+            &validation_failure)) {
+        continue;
+      }
+
       trajectory = std::move(plan.trajectory);
       return true;
     }
@@ -495,11 +664,12 @@ bool WeldStrategyPlanner::planFreeMoveToState(
 bool WeldStrategyPlanner::planFreeMoveToPose(
   const moveit::core::RobotState& start_state,
   const geometry_msgs::msg::Pose& target_pose,
+  const planning_scene::PlanningSceneConstPtr& planning_scene,
   const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
   moveit_msgs::msg::RobotTrajectory& trajectory,
   moveit::core::RobotState& end_state) const
 {
-  if (move_group == nullptr) {
+  if (move_group == nullptr || joint_model_group_ == nullptr || planning_scene == nullptr) {
     return false;
   }
 
@@ -539,6 +709,19 @@ bool WeldStrategyPlanner::planFreeMoveToPose(
         continue;
       }
 
+      std::string validation_failure;
+      if (!validateRobotTrajectory(
+            plan.trajectory,
+            start_state,
+            planning_scene,
+            joint_model_group_,
+            config_,
+            nullptr,
+            nullptr,
+            &validation_failure)) {
+        continue;
+      }
+
       trajectory = std::move(plan.trajectory);
       move_group->clearPoseTargets();
       return true;
@@ -573,20 +756,15 @@ bool WeldStrategyPlanner::trySequentialPilzLIN(const std::vector<geometry_msgs::
   }
 
   WeldPoseSampler sampler(config_);
-  IKCandidateGenerator ik_generator(config_, planning_scene, joint_model_group_);
-
   const WeldSample first_sample = makePointSample(points.front(), points.front(), points[1], 0);
-  const auto start_poses = sampler.generatePoseCandidates(first_sample);
-  auto start_candidates = ik_generator.generateIKCandidates(start_poses, start_state, 0);
   StateValidityChecker validity_checker(config_, planning_scene, joint_model_group_);
-  prependSeedCandidateIfUseful(start_candidates, start_state, first_sample, config_, validity_checker);
-  result.report.candidate_counts.push_back(start_candidates.size());
-  if (start_candidates.empty()) {
-    result.report.failure_reason = "No valid IK candidate for first weld point.";
+  if (!stateAtFirstSample(start_state, first_sample, config_) || !validity_checker.validateCandidate(start_state)) {
+    result.report.failure_reason = "Sequential Pilz LIN requires the current state to be at a collision-free first weld point.";
     return false;
   }
+  result.report.candidate_counts.push_back(1);
 
-  moveit::core::RobotState current_state = start_candidates.front().state;
+  moveit::core::RobotState current_state = start_state;
   move_group->setPlanningPipelineId("pilz_industrial_motion_planner");
   move_group->setPlannerId("LIN");
   move_group->setPlanningTime(config_.transfer_planning_time);
@@ -598,6 +776,7 @@ bool WeldStrategyPlanner::trySequentialPilzLIN(const std::vector<geometry_msgs::
       makePointSample(points[segment_index + 1], points[segment_index], points[segment_index + 1], segment_index);
     const auto pose_candidates = sampler.generatePoseCandidates(target_sample);
     bool segment_success = false;
+    std::string last_validation_failure;
 
     for (const auto& pose_candidate : pose_candidates) {
       move_group->clearPoseTargets();
@@ -622,6 +801,20 @@ bool WeldStrategyPlanner::trySequentialPilzLIN(const std::vector<geometry_msgs::
         continue;
       }
 
+      std::string validation_failure;
+      if (!validateRobotTrajectory(
+            plan.trajectory,
+            current_state,
+            planning_scene,
+            joint_model_group_,
+            config_,
+            &points[segment_index],
+            &points[segment_index + 1],
+            &validation_failure)) {
+        last_validation_failure = validation_failure;
+        continue;
+      }
+
       result.trajectories.push_back(plan.trajectory);
       current_state = end_state;
       segment_success = true;
@@ -632,6 +825,9 @@ bool WeldStrategyPlanner::trySequentialPilzLIN(const std::vector<geometry_msgs::
     if (!segment_success) {
       result.report.failed_segment = segment_index;
       result.report.failure_reason = "Pilz LIN failed or timed out at segment " + std::to_string(segment_index) + ".";
+      if (!last_validation_failure.empty()) {
+        result.report.failure_reason += " Last rejected LIN trajectory: " + last_validation_failure + ".";
+      }
       return false;
     }
   }
@@ -700,6 +896,19 @@ bool WeldStrategyPlanner::tryGreedyCustomSegments(const std::vector<geometry_msg
     result.report.failure_reason = "Custom WeldLinearPlanner produced an empty trajectory.";
     return false;
   }
+  std::string validation_failure;
+  if (!validateRobotTrajectory(
+        trajectory,
+        start_state,
+        planning_scene,
+        joint_model_group_,
+        config_,
+        nullptr,
+        nullptr,
+        &validation_failure)) {
+    result.report.failure_reason = "Custom WeldLinearPlanner produced a colliding trajectory: " + validation_failure + ".";
+    return false;
+  }
 
   result.trajectories = { trajectory };
   result.report.success = true;
@@ -758,6 +967,19 @@ bool WeldStrategyPlanner::tryLayeredGraphContinuous(const std::vector<geometry_m
     result.report.failure_reason = "Layered graph produced an empty trajectory.";
     return false;
   }
+  std::string validation_failure;
+  if (!validateRobotTrajectory(
+        trajectory,
+        start_state,
+        planning_scene,
+        joint_model_group_,
+        config_,
+        nullptr,
+        nullptr,
+        &validation_failure)) {
+    result.report.failure_reason = "Layered graph produced a colliding trajectory: " + validation_failure + ".";
+    return false;
+  }
 
   result.trajectories = { trajectory };
   result.report.success = true;
@@ -814,7 +1036,7 @@ bool WeldStrategyPlanner::trySegmentedReapproach(
       result.report.failed_segment = segment_index;
       moveit_msgs::msg::RobotTrajectory retreat_trajectory;
       moveit::core::RobotState retreat_state(current_state);
-      if (tryPlanRetreat(current_state, move_group, retreat_trajectory, retreat_state)) {
+      if (tryPlanRetreat(current_state, planning_scene, move_group, retreat_trajectory, retreat_state)) {
         result.trajectories.push_back(retreat_trajectory);
         current_state = retreat_state;
       }
@@ -826,23 +1048,27 @@ bool WeldStrategyPlanner::trySegmentedReapproach(
     return false;
   }
 
-  result.report.success = true;
-  result.success = true;
   if (result.report.segmented_breakpoints.empty()) {
+    result.report.success = true;
+    result.success = true;
     result.report.failure_reason.clear();
   } else {
     result.report.failure_reason = "Segmented fallback planned " + std::to_string(planned_segments) + " of " +
-                                   std::to_string(points.size() - 1) + " weld segments; see breakpoints.";
+                                   std::to_string(points.size() - 1) + " weld segments; refusing partial weld plan.";
+    result.report.success = false;
+    result.success = false;
   }
-  return true;
+  return result.report.success;
 }
 
 bool WeldStrategyPlanner::tryPlanRetreat(const moveit::core::RobotState& start_state,
+                                         const planning_scene::PlanningSceneConstPtr& planning_scene,
                                          const std::shared_ptr<mgi::MoveGroupInterface>& move_group,
                                          moveit_msgs::msg::RobotTrajectory& retreat_trajectory,
                                          moveit::core::RobotState& retreat_state) const
 {
-  if (move_group == nullptr || config_.fallback_retreat_distance <= 0.0) {
+  if (move_group == nullptr || planning_scene == nullptr || joint_model_group_ == nullptr ||
+      config_.fallback_retreat_distance <= 0.0) {
     return false;
   }
 
@@ -869,6 +1095,18 @@ bool WeldStrategyPlanner::tryPlanRetreat(const moveit::core::RobotState& start_s
   }
 
   if (!extractLastState(plan.trajectory, start_state, retreat_state)) {
+    return false;
+  }
+  std::string validation_failure;
+  if (!validateRobotTrajectory(
+        plan.trajectory,
+        start_state,
+        planning_scene,
+        joint_model_group_,
+        config_,
+        nullptr,
+        nullptr,
+        &validation_failure)) {
     return false;
   }
   retreat_trajectory = plan.trajectory;
