@@ -134,6 +134,8 @@ ament_target_dependencies(
   moveit_core
   moveit_msgs
   moveit_ros_planning_interface
+  geometric_shapes
+  shape_msgs
   proj_interfaces
   tf2
   tf2_ros
@@ -148,6 +150,8 @@ ament_target_dependencies(
   moveit_core
   moveit_msgs
   moveit_ros_planning_interface
+  geometric_shapes
+  shape_msgs
   proj_interfaces
   tf2
   tf2_ros

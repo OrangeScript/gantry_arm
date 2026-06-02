@@ -27,8 +27,9 @@ int main(int argc, char** argv)
     moveit_msgs::msg::CollisionObject collision_object;
     collision_object.id = "workpiece_stl"; // 碰撞体的名字
     
-    // 【关键】修改为你的机械臂基坐标系名称 (例如 "base_link" 或 "world")
-    collision_object.header.frame_id = "world"; 
+    // 使用 MoveIt planning scene 一定认识的模型根坐标系。SRDF 里的 world 是 virtual_joint 父 frame，
+    // 但某些本地 PlanningScene 不会把它作为可直接添加碰撞物体的 frame。
+    collision_object.header.frame_id = "base_link";
 
     RCLCPP_INFO(node->get_logger(), "正在读取 STL 文件...");
 

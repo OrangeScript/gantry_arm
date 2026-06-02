@@ -3,22 +3,34 @@ weld_strategy_planner_node:
     end_effector_link: eef
     base_frame: world
     action_name: execute_weld_strategy_task
+    planning_scene_service: /get_planning_scene
+    apply_planning_scene_service: /apply_planning_scene
+    sync_planning_scene_from_move_group: true
+    mirror_add_stl_collision_object: true
+    apply_mirrored_collision_object_to_move_group: true
+    collision_object_id: workpiece_stl
+    collision_mesh_resource: package://proj/meshes/workpiece.STL
+    collision_mesh_frame: base_link
+    collision_mesh_scale: [1.0, 1.0, 1.0]
+    collision_mesh_position: [0.0, 0.5, 0.0]
+    collision_mesh_rpy: [0.0, 0.0, 0.0]
     output_trajectory_topic: /display_planned_path
     output_marker_topic: /hybrid_weld_markers
     tf_timeout_seconds: 0.25
 
     tcp_sample_step: 0.02
-    ik_timeout: 0.05
+    ik_timeout: 0.1
     max_candidates_per_layer: 12
-    ik_attempts_per_pose: 3
-    random_seed_distance: 0.8
+    ik_attempts_per_pose: 10
+    random_seed_distance: 2.5
 
     roll_samples: [0.0, 0.78539816339, -0.78539816339, 1.57079632679, -1.57079632679, 2.35619449019, -2.35619449019, 3.14159265359]
-    work_angle_samples: [0.0, 0.1745329252, -0.1745329252]
-    travel_angle_samples: [0.0, 0.1745329252, -0.1745329252]
+    work_angle_samples: [0.0, 0.1745329252, -0.1745329252, 0.3490658504, -0.3490658504, 0.5235987756, -0.5235987756, 0.78539816339, -0.78539816339]
+    travel_angle_samples: [0.0, 0.1745329252, -0.1745329252, 0.3490658504, -0.3490658504, 0.5235987756, -0.5235987756, 0.78539816339, -0.78539816339]
     stickout_samples: [0.0]
     orientation_reference_axis: [0.0, 0.0, -1.0]
     tool_rpy_offset: [0.0, 0.0, 0.0]
+    use_task_point_orientations: true
 
     max_joint_interpolation_step: 0.08
     max_tcp_line_error: 0.012
@@ -30,9 +42,17 @@ weld_strategy_planner_node:
     joint_limit_weight: 0.05
 
     fallback_retreat_distance: 0.08
-    approach_planning_time: 2.0
-    transfer_planning_time: 2.0
-    max_approach_targets: 6
-    max_approach_attempts: 48
+    approach_planning_time: 1.0
+    transfer_planning_time: 1.0
+    max_approach_targets: 2
+    max_approach_attempts: 12
     approach_position_tolerance: 0.01
     approach_orientation_tolerance: 0.12
+
+    enable_parallel_cartesian_segments: true
+    enable_legacy_fallback_after_parallel: false
+    parallel_cartesian_threads: 4
+    max_cartesian_segment_pose_attempts: 144
+    max_cartesian_segment_solutions: 6
+    cartesian_connection_beam_width: 4
+    cartesian_min_fraction: 0.999

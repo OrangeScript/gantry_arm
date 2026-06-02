@@ -7,21 +7,28 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <tuple>
 #include <vector>
 
+#include <Eigen/Geometry>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometric_shapes/shape_operations.h>
+#include <geometric_shapes/shapes.h>
 #include <moveit/move_group_interface/move_group_interface.hpp>
 #include <moveit/planning_scene_monitor/planning_scene_monitor.hpp>
 #include <moveit/robot_state/conversions.hpp>
+#include <moveit_msgs/msg/collision_object.hpp>
 #include <moveit_msgs/msg/display_trajectory.hpp>
+#include <moveit_msgs/srv/apply_planning_scene.hpp>
 #include <proj/weld_pose_sampler.hpp>
 #include <proj/weld_strategy_planner.hpp>
 #include <proj_interfaces/action/execute_hybrid_weld_task.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
+#include <shape_msgs/msg/mesh.hpp>
 #include <std_msgs/msg/color_rgba.hpp>
 #include <tf2/LinearMath/Quaternion.hpp>
 #include <tf2_ros/buffer.h>
@@ -95,6 +102,25 @@ public:
     config_.base_frame = declareOrGet<std::string>(*this, "base_frame", "base_link");
     robot_description_param_ = declareOrGet<std::string>(*this, "robot_description_param", "robot_description");
     action_name_ = declareOrGet<std::string>(*this, "action_name", "execute_weld_strategy_task");
+    planning_scene_service_ = declareOrGet<std::string>(*this, "planning_scene_service", "/get_planning_scene");
+    apply_planning_scene_service_ =
+      declareOrGet<std::string>(*this, "apply_planning_scene_service", "/apply_planning_scene");
+    sync_planning_scene_from_move_group_ =
+      declareOrGet<bool>(*this, "sync_planning_scene_from_move_group", true);
+    mirror_add_stl_collision_object_ =
+      declareOrGet<bool>(*this, "mirror_add_stl_collision_object", true);
+    apply_mirrored_collision_object_to_move_group_ =
+      declareOrGet<bool>(*this, "apply_mirrored_collision_object_to_move_group", true);
+    collision_object_id_ = declareOrGet<std::string>(*this, "collision_object_id", "workpiece_stl");
+    collision_mesh_resource_ =
+      declareOrGet<std::string>(*this, "collision_mesh_resource", "package://proj/meshes/workpiece.STL");
+    collision_mesh_frame_ = declareOrGet<std::string>(*this, "collision_mesh_frame", config_.base_frame);
+    collision_mesh_scale_ =
+      declareOrGet<std::vector<double>>(*this, "collision_mesh_scale", std::vector<double>{ 1.0, 1.0, 1.0 });
+    collision_mesh_position_ =
+      declareOrGet<std::vector<double>>(*this, "collision_mesh_position", std::vector<double>{ 0.0, 0.5, 0.0 });
+    collision_mesh_rpy_ =
+      declareOrGet<std::vector<double>>(*this, "collision_mesh_rpy", std::vector<double>{ 0.0, 0.0, 0.0 });
     output_trajectory_topic_ =
       declareOrGet<std::string>(*this, "output_trajectory_topic", "/display_planned_path");
     output_marker_topic_ = declareOrGet<std::string>(*this, "output_marker_topic", "/hybrid_weld_markers");
@@ -115,6 +141,8 @@ public:
     config_.orientation_reference_axis =
       declareOrGet<std::vector<double>>(*this, "orientation_reference_axis", config_.orientation_reference_axis);
     config_.tool_rpy_offset = declareOrGet<std::vector<double>>(*this, "tool_rpy_offset", config_.tool_rpy_offset);
+    config_.use_task_point_orientations =
+      declareOrGet<bool>(*this, "use_task_point_orientations", config_.use_task_point_orientations);
     config_.max_joint_interpolation_step =
       declareOrGet<double>(*this, "max_joint_interpolation_step", config_.max_joint_interpolation_step);
     config_.max_tcp_line_error = declareOrGet<double>(*this, "max_tcp_line_error", config_.max_tcp_line_error);
@@ -137,6 +165,20 @@ public:
       declareOrGet<double>(*this, "approach_position_tolerance", config_.approach_position_tolerance);
     config_.approach_orientation_tolerance =
       declareOrGet<double>(*this, "approach_orientation_tolerance", config_.approach_orientation_tolerance);
+    config_.enable_parallel_cartesian_segments =
+      declareOrGet<bool>(*this, "enable_parallel_cartesian_segments", config_.enable_parallel_cartesian_segments);
+    config_.enable_legacy_fallback_after_parallel =
+      declareOrGet<bool>(*this, "enable_legacy_fallback_after_parallel", config_.enable_legacy_fallback_after_parallel);
+    config_.parallel_cartesian_threads =
+      declareOrGet<int>(*this, "parallel_cartesian_threads", config_.parallel_cartesian_threads);
+    config_.max_cartesian_segment_pose_attempts =
+      declareOrGet<int>(*this, "max_cartesian_segment_pose_attempts", config_.max_cartesian_segment_pose_attempts);
+    config_.max_cartesian_segment_solutions =
+      declareOrGet<int>(*this, "max_cartesian_segment_solutions", config_.max_cartesian_segment_solutions);
+    config_.cartesian_connection_beam_width =
+      declareOrGet<int>(*this, "cartesian_connection_beam_width", config_.cartesian_connection_beam_width);
+    config_.cartesian_min_fraction =
+      declareOrGet<double>(*this, "cartesian_min_fraction", config_.cartesian_min_fraction);
 
     display_trajectory_pub_ = create_publisher<moveit_msgs::msg::DisplayTrajectory>(output_trajectory_topic_, 10);
     marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
@@ -181,6 +223,9 @@ private:
     planning_scene_monitor_->startSceneMonitor();
     planning_scene_monitor_->startWorldGeometryMonitor();
     planning_scene_monitor_->startStateMonitor();
+    planning_scene_monitor_->startPublishingPlanningScene(
+      planning_scene_monitor::PlanningSceneMonitor::UPDATE_SCENE);
+    publishConfiguredCollisionObjectAtStartup();
     init_timer_->cancel();
     RCLCPP_INFO(get_logger(), "PlanningSceneMonitor is ready for WeldStrategyPlanner.");
   }
@@ -290,6 +335,18 @@ private:
       return;
     }
 
+    applyConfiguredCollisionObjectToMoveGroup();
+
+    if (sync_planning_scene_from_move_group_) {
+      const bool synced = planning_scene_monitor_->requestPlanningSceneState(planning_scene_service_);
+      if (!synced) {
+        RCLCPP_WARN(
+          get_logger(),
+          "Could not sync planning scene from %s; using local PlanningSceneMonitor state only.",
+          planning_scene_service_.c_str());
+      }
+    }
+
     planning_scene::PlanningScenePtr planning_scene;
     {
       planning_scene_monitor::LockedPlanningSceneRO locked_scene(planning_scene_monitor_);
@@ -300,13 +357,55 @@ private:
       planning_scene = locked_scene->diff();
       planning_scene->decoupleParent();
     }
+    mirrorConfiguredCollisionObject(planning_scene);
+    logWorldObjects(planning_scene);
 
     config_.velocity_scale = std::clamp(goal->velocity_scale, 0.01, 1.0);
     config_.acceleration_scale = std::clamp(goal->acceleration_scale, 0.01, 1.0);
     proj::WeldStrategyPlanner planner(config_, robot_model, joint_model_group);
 
     publish_feedback("strategy_search", 0, 0.08F);
-    auto plan_result = planner.planHybridTask(points, *current_state, planning_scene, move_group);
+    const auto planning_started_at = std::chrono::steady_clock::now();
+    const auto* task_poses = config_.use_task_point_orientations ? &display_poses : nullptr;
+    RCLCPP_INFO(
+      get_logger(),
+      "Starting weld strategy search: segments=%zu use_task_point_orientations=%s",
+      total_segments,
+      task_poses != nullptr ? "true" : "false");
+
+    std::atomic_bool planning_done{ false };
+    std::thread planning_heartbeat([this, goal_handle, total_segments, planning_started_at, &planning_done]() {
+      while (!planning_done.load()) {
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        if (planning_done.load()) {
+          break;
+        }
+        const auto elapsed =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - planning_started_at).count();
+        auto heartbeat = std::make_shared<ExecuteHybridWeldTask::Feedback>();
+        heartbeat->stage = "strategy_search";
+        heartbeat->current_segment = 0;
+        heartbeat->total_segments = static_cast<uint32_t>(total_segments);
+        heartbeat->progress = 0.08F;
+        goal_handle->publish_feedback(heartbeat);
+        RCLCPP_INFO(
+          get_logger(),
+          "Weld strategy search still running after %.1fs: waiting for Cartesian segment search/OMPL links.",
+          elapsed);
+      }
+    });
+    auto plan_result = planner.planHybridTask(points, *current_state, planning_scene, move_group, task_poses);
+    planning_done.store(true);
+    if (planning_heartbeat.joinable()) {
+      planning_heartbeat.join();
+    }
+    const auto planning_elapsed =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - planning_started_at).count();
+    RCLCPP_INFO(
+      get_logger(),
+      "Weld strategy search finished in %.3fs: %s",
+      planning_elapsed,
+      plan_result.report.toString().c_str());
     publishDisplayTrajectory(plan_result.start_state, plan_result.trajectories);
 
     const std::size_t completed_segments = plan_result.report.success ?
@@ -321,6 +420,7 @@ private:
       plan_result.report.segmented_breakpoints);
 
     if (!plan_result.report.success) {
+      publish_feedback("failed", completed_segments, 1.0F);
       finish(
         goal_handle,
         result,
@@ -380,12 +480,221 @@ private:
     }
   }
 
+  void logWorldObjects(const planning_scene::PlanningSceneConstPtr& planning_scene) const
+  {
+    if (planning_scene == nullptr || planning_scene->getWorld() == nullptr) {
+      RCLCPP_WARN(get_logger(), "Planning scene is missing a collision world.");
+      return;
+    }
+
+    const auto object_ids = planning_scene->getWorld()->getObjectIds();
+    std::ostringstream stream;
+    for (std::size_t index = 0; index < object_ids.size(); ++index) {
+      if (index > 0) {
+        stream << ",";
+      }
+      stream << object_ids[index];
+    }
+
+    RCLCPP_INFO(
+      get_logger(),
+      "Planning scene world contains %zu collision object(s): [%s]",
+      object_ids.size(),
+      stream.str().c_str());
+  }
+
+  static double vectorValueOrDefault(const std::vector<double>& values, std::size_t index, double fallback)
+  {
+    return index < values.size() ? values[index] : fallback;
+  }
+
+  geometry_msgs::msg::Pose configuredCollisionPose() const
+  {
+    tf2::Quaternion orientation;
+    orientation.setRPY(
+      vectorValueOrDefault(collision_mesh_rpy_, 0, 0.0),
+      vectorValueOrDefault(collision_mesh_rpy_, 1, 0.0),
+      vectorValueOrDefault(collision_mesh_rpy_, 2, 0.0));
+    orientation.normalize();
+
+    geometry_msgs::msg::Pose pose;
+    pose.position.x = vectorValueOrDefault(collision_mesh_position_, 0, 0.0);
+    pose.position.y = vectorValueOrDefault(collision_mesh_position_, 1, 0.0);
+    pose.position.z = vectorValueOrDefault(collision_mesh_position_, 2, 0.0);
+    pose.orientation.x = orientation.x();
+    pose.orientation.y = orientation.y();
+    pose.orientation.z = orientation.z();
+    pose.orientation.w = orientation.w();
+    return pose;
+  }
+
+  bool buildConfiguredCollisionObject(moveit_msgs::msg::CollisionObject& collision_object) const
+  {
+    if (collision_mesh_resource_.empty() || collision_object_id_.empty()) {
+      RCLCPP_WARN(get_logger(), "Configured collision object resource/id is empty.");
+      return false;
+    }
+
+    const Eigen::Vector3d scale(
+      vectorValueOrDefault(collision_mesh_scale_, 0, 1.0),
+      vectorValueOrDefault(collision_mesh_scale_, 1, 1.0),
+      vectorValueOrDefault(collision_mesh_scale_, 2, 1.0));
+    std::unique_ptr<shapes::Mesh> mesh(shapes::createMeshFromResource(collision_mesh_resource_, scale));
+    if (!mesh) {
+      RCLCPP_ERROR(
+        get_logger(),
+        "Failed to load mirrored collision mesh resource: %s",
+        collision_mesh_resource_.c_str());
+      return false;
+    }
+
+    shapes::ShapeMsg shape_msg;
+    if (!shapes::constructMsgFromShape(mesh.get(), shape_msg)) {
+      RCLCPP_ERROR(get_logger(), "Failed to convert mirrored collision mesh to a ROS message.");
+      return false;
+    }
+
+    collision_object = moveit_msgs::msg::CollisionObject();
+    collision_object.header.frame_id = collision_mesh_frame_.empty() ? config_.base_frame : collision_mesh_frame_;
+    collision_object.id = collision_object_id_;
+    collision_object.meshes.push_back(boost::get<shape_msgs::msg::Mesh>(shape_msg));
+    collision_object.mesh_poses.push_back(configuredCollisionPose());
+    collision_object.operation = moveit_msgs::msg::CollisionObject::ADD;
+    return true;
+  }
+
+  void normalizeCollisionObjectFrame(moveit_msgs::msg::CollisionObject& collision_object,
+                                     const planning_scene::PlanningSceneConstPtr& planning_scene) const
+  {
+    if (planning_scene == nullptr || planning_scene->knowsFrameTransform(collision_object.header.frame_id)) {
+      return;
+    }
+
+    const auto robot_model = planning_scene->getRobotModel();
+    const std::string fallback_frame = robot_model ? robot_model->getModelFrame() : std::string("base_link");
+    RCLCPP_WARN(
+      get_logger(),
+      "Collision object frame '%s' is unknown to the local planning scene; using model frame '%s' instead.",
+      collision_object.header.frame_id.c_str(),
+      fallback_frame.c_str());
+    collision_object.header.frame_id = fallback_frame;
+  }
+
+  bool applyConfiguredCollisionObjectToMoveGroup()
+  {
+    if (!mirror_add_stl_collision_object_ || !apply_mirrored_collision_object_to_move_group_) {
+      return true;
+    }
+
+    moveit_msgs::msg::CollisionObject collision_object;
+    if (!buildConfiguredCollisionObject(collision_object)) {
+      return false;
+    }
+
+    auto client = create_client<moveit_msgs::srv::ApplyPlanningScene>(apply_planning_scene_service_);
+    if (!client->wait_for_service(std::chrono::seconds(1))) {
+      RCLCPP_WARN(
+        get_logger(),
+        "Could not apply mirrored collision object to move_group: service %s is not available.",
+        apply_planning_scene_service_.c_str());
+      return false;
+    }
+
+    auto request = std::make_shared<moveit_msgs::srv::ApplyPlanningScene::Request>();
+    request->scene.is_diff = true;
+    request->scene.world.collision_objects.push_back(collision_object);
+    auto future = client->async_send_request(request);
+    if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+      RCLCPP_WARN(
+        get_logger(),
+        "Timed out applying mirrored collision object '%s' to move_group.",
+        collision_object.id.c_str());
+      return false;
+    }
+
+    if (!future.get()->success) {
+      RCLCPP_WARN(
+        get_logger(),
+        "move_group rejected mirrored collision object '%s'.",
+        collision_object.id.c_str());
+      return false;
+    }
+
+    RCLCPP_INFO(
+      get_logger(),
+      "Applied mirrored collision object to move_group: id=%s service=%s",
+      collision_object.id.c_str(),
+      apply_planning_scene_service_.c_str());
+    return true;
+  }
+
+  bool publishConfiguredCollisionObjectAtStartup()
+  {
+    if (!mirror_add_stl_collision_object_ || planning_scene_monitor_ == nullptr) {
+      return true;
+    }
+
+    bool mirrored = false;
+    {
+      planning_scene_monitor::LockedPlanningSceneRW locked_scene(planning_scene_monitor_);
+      if (!locked_scene) {
+        RCLCPP_WARN(get_logger(), "Could not lock local planning scene to add startup collision object.");
+        return false;
+      }
+      mirrored = mirrorConfiguredCollisionObject(locked_scene.operator const planning_scene::PlanningScenePtr&());
+    }
+
+    if (mirrored) {
+      planning_scene_monitor_->triggerSceneUpdateEvent(planning_scene_monitor::PlanningSceneMonitor::UPDATE_SCENE);
+      planning_scene_monitor::LockedPlanningSceneRO scene(planning_scene_monitor_);
+      if (scene) {
+        logWorldObjects(scene.operator const planning_scene::PlanningSceneConstPtr&());
+      }
+    }
+    return mirrored;
+  }
+
+  bool mirrorConfiguredCollisionObject(const planning_scene::PlanningScenePtr& planning_scene) const
+  {
+    if (!mirror_add_stl_collision_object_) {
+      return true;
+    }
+    if (planning_scene == nullptr) {
+      RCLCPP_WARN(get_logger(), "Static collision object mirror is enabled, but planning scene is empty.");
+      return false;
+    }
+
+    moveit_msgs::msg::CollisionObject collision_object;
+    if (!buildConfiguredCollisionObject(collision_object)) {
+      return false;
+    }
+    normalizeCollisionObjectFrame(collision_object, planning_scene);
+
+    if (!planning_scene->processCollisionObjectMsg(collision_object)) {
+      RCLCPP_ERROR(
+        get_logger(),
+        "Failed to mirror collision object '%s' into local planning scene. frame=%s",
+        collision_object.id.c_str(),
+        collision_object.header.frame_id.c_str());
+      return false;
+    }
+    RCLCPP_INFO(
+      get_logger(),
+      "Mirrored collision object into local planning scene: id=%s resource=%s frame=%s",
+      collision_object.id.c_str(),
+      collision_mesh_resource_.c_str(),
+      collision_object.header.frame_id.c_str());
+    return true;
+  }
+
   std::vector<geometry_msgs::msg::Point>
   transformTaskPoints(const ExecuteHybridWeldTask::Goal& goal,
                       std::vector<geometry_msgs::msg::Pose>& display_poses) const
   {
     std::vector<geometry_msgs::msg::Point> points;
     points.reserve(goal.task.points.size());
+    std::vector<geometry_msgs::msg::Pose> transformed_poses;
+    transformed_poses.reserve(goal.task.points.size());
 
     const std::string source_frame =
       goal.task.header.frame_id.empty() ? config_.base_frame : goal.task.header.frame_id;
@@ -414,9 +723,10 @@ private:
         }
       }
       points.push_back(transformed.pose.position);
+      transformed_poses.push_back(transformed.pose);
     }
 
-    display_poses = buildDisplayPoses(points);
+    display_poses = config_.use_task_point_orientations ? transformed_poses : buildDisplayPoses(points);
     return points;
   }
 
@@ -556,9 +866,20 @@ private:
   proj::WeldPlannerConfig config_;
   std::string robot_description_param_;
   std::string action_name_;
+  std::string planning_scene_service_;
+  std::string apply_planning_scene_service_;
+  std::string collision_object_id_;
+  std::string collision_mesh_resource_;
+  std::string collision_mesh_frame_;
+  std::vector<double> collision_mesh_scale_;
+  std::vector<double> collision_mesh_position_;
+  std::vector<double> collision_mesh_rpy_;
   std::string output_trajectory_topic_;
   std::string output_marker_topic_;
   double tf_timeout_seconds_{ 0.25 };
+  bool sync_planning_scene_from_move_group_{ true };
+  bool mirror_add_stl_collision_object_{ true };
+  bool apply_mirrored_collision_object_to_move_group_{ true };
 
   tf2_ros::Buffer tf_buffer_;
   tf2_ros::TransformListener tf_listener_;

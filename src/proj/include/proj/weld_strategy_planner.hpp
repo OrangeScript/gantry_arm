@@ -24,10 +24,10 @@ struct WeldPlannerConfig
   std::string base_frame{ "base_link" };
 
   double tcp_sample_step{ 0.02 };
-  double ik_timeout{ 0.05 };
+  double ik_timeout{ 0.1 };
   int max_candidates_per_layer{ 12 };
-  int ik_attempts_per_pose{ 3 };
-  double random_seed_distance{ 0.8 };
+  int ik_attempts_per_pose{ 10 };
+  double random_seed_distance{ 2.5 };
 
   std::vector<double> roll_samples{ 0.0, 1.57079632679, -1.57079632679, 3.14159265359 };
   std::vector<double> work_angle_samples{ 0.0, 0.1745329252, -0.1745329252 };
@@ -35,6 +35,7 @@ struct WeldPlannerConfig
   std::vector<double> stickout_samples{ 0.0 };
   std::vector<double> orientation_reference_axis{ 0.0, 0.0, -1.0 };
   std::vector<double> tool_rpy_offset{ 0.0, 0.0, 0.0 };
+  bool use_task_point_orientations{ true };
 
   double max_joint_interpolation_step{ 0.08 };
   double max_tcp_line_error{ 0.01 };
@@ -54,6 +55,14 @@ struct WeldPlannerConfig
   int max_approach_attempts{ 48 };
   double approach_position_tolerance{ 0.01 };
   double approach_orientation_tolerance{ 0.12 };
+
+  bool enable_parallel_cartesian_segments{ true };
+  bool enable_legacy_fallback_after_parallel{ false };
+  int parallel_cartesian_threads{ 4 };
+  int max_cartesian_segment_pose_attempts{ 72 };
+  int max_cartesian_segment_solutions{ 6 };
+  int cartesian_connection_beam_width{ 4 };
+  double cartesian_min_fraction{ 0.999 };
 };
 
 struct WeldSample
@@ -135,7 +144,8 @@ public:
     const std::vector<geometry_msgs::msg::Point>& points,
     const moveit::core::RobotState& start_state,
     const planning_scene::PlanningSceneConstPtr& planning_scene,
-    const std::shared_ptr<moveit::planning_interface::MoveGroupInterface>& move_group) const;
+    const std::shared_ptr<moveit::planning_interface::MoveGroupInterface>& move_group,
+    const std::vector<geometry_msgs::msg::Pose>* task_poses = nullptr) const;
 
   bool tryPilzSequenceLIN(const std::vector<geometry_msgs::msg::Point>& points,
                           const moveit::core::RobotState& start_state,
@@ -162,6 +172,13 @@ public:
                               WeldPlanResult& result) const;
 
 private:
+  bool tryParallelCartesianSegments(
+    const std::vector<geometry_msgs::msg::Point>& points,
+    const moveit::core::RobotState& start_state,
+    const planning_scene::PlanningSceneConstPtr& planning_scene,
+    const std::shared_ptr<moveit::planning_interface::MoveGroupInterface>& move_group,
+    const std::vector<geometry_msgs::msg::Pose>* task_poses,
+    WeldPlanResult& result) const;
   std::vector<ApproachPlan> planApproachesToFirstPoint(
     const std::vector<geometry_msgs::msg::Point>& points,
     const moveit::core::RobotState& start_state,
