@@ -637,6 +637,12 @@ bool WeldStrategyPlanner::tryParallelCartesianSegments(
     std::size_t duplicate_start_rejections{ 0 };
     std::size_t cartesian_attempts{ 0 };
     std::size_t cartesian_successes{ 0 };
+    std::size_t cartesian_fraction_failures{ 0 };
+    std::size_t cartesian_empty_failures{ 0 };
+    std::size_t cartesian_endpoint_failures{ 0 };
+    std::size_t cartesian_validation_failures{ 0 };
+    std::size_t graph_fallback_attempts{ 0 };
+    std::size_t graph_fallback_successes{ 0 };
   };
 
   struct PosePair
@@ -712,20 +718,6 @@ bool WeldStrategyPlanner::tryParallelCartesianSegments(
   };
 
   std::mutex planning_scene_mutex;
-  auto make_validity_callback =
-    [&](const planning_scene::PlanningSceneConstPtr& scene) -> moveit::core::GroupStateValidityCallbackFn {
-    return [&, scene](moveit::core::RobotState* robot_state,
-                      const moveit::core::JointModelGroup* group,
-                      const double* joint_group_variable_values) {
-      if (robot_state == nullptr || group == nullptr || joint_group_variable_values == nullptr) {
-        return false;
-      }
-      robot_state->setJointGroupPositions(group, joint_group_variable_values);
-      robot_state->update();
-      std::lock_guard<std::mutex> lock(planning_scene_mutex);
-      return validateStateCollisionFree(*robot_state, scene, group);
-    };
-  };
 
   auto solve_segment = [&](std::size_t segment_index) {
     SegmentResult output;
@@ -805,14 +797,212 @@ bool WeldStrategyPlanner::tryParallelCartesianSegments(
     }
     output.pose_candidates = pose_pairs.size();
 
-    const auto validity_callback = make_validity_callback(planning_scene);
     const moveit::core::MaxEEFStep max_step(std::max(0.001, config_.tcp_sample_step));
     moveit::core::CartesianPrecision precision;
     precision.translational = std::clamp(config_.max_tcp_line_error * 0.5, 0.0005, 0.003);
     precision.rotational = std::clamp(config_.max_orientation_error * 0.1, 0.002, 0.03);
     precision.max_resolution = 0.01;
+    const std::size_t graph_fallback_limit =
+      static_cast<std::size_t>(std::max(0, config_.max_graph_fallback_attempts_per_segment));
 
-    std::string last_failure;
+    auto interpolate_pose = [](const geometry_msgs::msg::Pose& start_pose,
+                               const geometry_msgs::msg::Pose& end_pose,
+                               double ratio) {
+      geometry_msgs::msg::Pose pose;
+      pose.position.x = start_pose.position.x + (end_pose.position.x - start_pose.position.x) * ratio;
+      pose.position.y = start_pose.position.y + (end_pose.position.y - start_pose.position.y) * ratio;
+      pose.position.z = start_pose.position.z + (end_pose.position.z - start_pose.position.z) * ratio;
+
+      const Eigen::Quaterniond start_orientation(
+        start_pose.orientation.w, start_pose.orientation.x, start_pose.orientation.y, start_pose.orientation.z);
+      const Eigen::Quaterniond end_orientation(
+        end_pose.orientation.w, end_pose.orientation.x, end_pose.orientation.y, end_pose.orientation.z);
+      const Eigen::Quaterniond orientation =
+        start_orientation.normalized().slerp(ratio, end_orientation.normalized()).normalized();
+      pose.orientation.x = orientation.x();
+      pose.orientation.y = orientation.y();
+      pose.orientation.z = orientation.z();
+      pose.orientation.w = orientation.w();
+      return pose;
+    };
+
+    auto try_graph_cartesian_segment =
+      [&](const PoseCandidate& start_pose,
+          const PoseCandidate& end_pose,
+          const moveit::core::RobotState& start_ik_state,
+          std::size_t pose_index,
+          SegmentCandidate& candidate,
+          std::string& failure_reason) {
+        std::lock_guard<std::mutex> graph_lock(planning_scene_mutex);
+        const double segment_length = pointDistance(points[segment_index], points[segment_index + 1]);
+        const double graph_step = std::max(0.02, config_.tcp_sample_step * 2.0);
+        const std::size_t intervals = static_cast<std::size_t>(
+          std::clamp(
+            std::ceil(segment_length / graph_step),
+            1.0,
+            static_cast<double>(std::max(1, config_.graph_fallback_max_intervals))));
+
+        std::vector<WeldSample> graph_samples;
+        std::vector<std::vector<IKCandidate>> layers;
+        graph_samples.reserve(intervals + 1);
+        layers.reserve(intervals + 1);
+
+        WeldPlannerConfig graph_config = config_;
+        graph_config.ik_attempts_per_pose = std::max(config_.ik_attempts_per_pose, 8);
+        graph_config.max_candidates_per_layer = std::max(config_.max_candidates_per_layer, 8);
+
+        IKCandidateGenerator generator(graph_config, planning_scene, joint_model_group_);
+        StateValidityChecker validity_checker(graph_config, planning_scene, joint_model_group_);
+
+        auto select_pose_candidates = [](std::vector<PoseCandidate> candidates, std::size_t limit) {
+          std::sort(candidates.begin(), candidates.end(), [](const PoseCandidate& lhs, const PoseCandidate& rhs) {
+            return lhs.score < rhs.score;
+          });
+          if (candidates.size() <= limit) {
+            return candidates;
+          }
+
+          std::vector<PoseCandidate> selected;
+          selected.reserve(limit);
+          const std::size_t preferred_count = std::max<std::size_t>(1, limit * 2 / 3);
+          const std::size_t top_count = std::min(preferred_count, candidates.size());
+          selected.insert(selected.end(), candidates.begin(), candidates.begin() + top_count);
+
+          const std::size_t remaining_slots = limit - selected.size();
+          const std::size_t remaining_candidates = candidates.size() - top_count;
+          for (std::size_t slot = 0; slot < remaining_slots && remaining_candidates > 0; ++slot) {
+            const std::size_t offset = ((slot + 1) * remaining_candidates) / (remaining_slots + 1);
+            const std::size_t index = std::min(top_count + offset, candidates.size() - 1);
+            selected.push_back(candidates[index]);
+          }
+          return selected;
+        };
+
+        auto make_orientation_family =
+          [&](const geometry_msgs::msg::Pose& base_pose, double base_score) {
+            const auto roll_samples = config_.roll_samples.empty() ? std::vector<double>{ 0.0 } : config_.roll_samples;
+            const auto work_samples =
+              config_.work_angle_samples.empty() ? std::vector<double>{ 0.0 } : config_.work_angle_samples;
+            const auto travel_samples =
+              config_.travel_angle_samples.empty() ? std::vector<double>{ 0.0 } : config_.travel_angle_samples;
+
+            const Eigen::Quaterniond base_orientation(
+              base_pose.orientation.w,
+              base_pose.orientation.x,
+              base_pose.orientation.y,
+              base_pose.orientation.z);
+            std::vector<PoseCandidate> candidates;
+            candidates.reserve(roll_samples.size() * work_samples.size() * travel_samples.size());
+            for (double roll : roll_samples) {
+              for (double work_angle : work_samples) {
+                for (double travel_angle : travel_samples) {
+                  const Eigen::Quaterniond perturbation =
+                    Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX()) *
+                    Eigen::AngleAxisd(work_angle, Eigen::Vector3d::UnitY()) *
+                    Eigen::AngleAxisd(travel_angle, Eigen::Vector3d::UnitZ());
+                  const Eigen::Quaterniond orientation =
+                    (base_orientation.normalized() * perturbation).normalized();
+
+                  PoseCandidate candidate;
+                  candidate.pose = base_pose;
+                  candidate.pose.orientation.x = orientation.x();
+                  candidate.pose.orientation.y = orientation.y();
+                  candidate.pose.orientation.z = orientation.z();
+                  candidate.pose.orientation.w = orientation.w();
+                  candidate.roll = roll;
+                  candidate.work_angle = work_angle;
+                  candidate.travel_angle = travel_angle;
+                  candidate.score = base_score + std::abs(roll) * 0.05 +
+                                    std::abs(work_angle) + std::abs(travel_angle);
+                  candidates.push_back(candidate);
+                }
+              }
+            }
+            return select_pose_candidates(
+              std::move(candidates),
+              static_cast<std::size_t>(std::max(1, config_.graph_fallback_max_pose_candidates)));
+          };
+
+        for (std::size_t layer_index = 0; layer_index <= intervals; ++layer_index) {
+          const double ratio = static_cast<double>(layer_index) / static_cast<double>(intervals);
+          const auto pose = interpolate_pose(start_pose.pose, end_pose.pose, ratio);
+
+          WeldSample sample;
+          sample.point = pose.position;
+          sample.segment_start = points[segment_index];
+          sample.segment_end = points[segment_index + 1];
+          sample.source_segment = segment_index;
+          graph_samples.push_back(sample);
+
+          std::vector<IKCandidate> layer_candidates;
+          if (layer_index == 0) {
+            IKCandidate seed_candidate(start_ik_state);
+            seed_candidate.target_pose = pose;
+            seed_candidate.layer_index = layer_index;
+            seed_candidate.pose_index = pose_index;
+            seed_candidate.score = start_pose.score;
+            layer_candidates.push_back(seed_candidate);
+          } else {
+            const double layer_score = start_pose.score * (1.0 - ratio) + end_pose.score * ratio;
+            const auto pose_candidates = make_orientation_family(pose, layer_score);
+            layer_candidates = generator.generateIKCandidates(pose_candidates, start_ik_state, layer_index);
+          }
+
+          if (layer_candidates.empty()) {
+            failure_reason =
+              "graph fallback found no IK candidates at layer " + std::to_string(layer_index) +
+              " after trying orientation family.";
+            return false;
+          }
+          layers.push_back(std::move(layer_candidates));
+        }
+
+        LayeredGraphPlanner graph_planner(graph_config);
+        const auto graph_result = graph_planner.solveLayeredGraph(layers, graph_samples, validity_checker);
+        if (!graph_result.success) {
+          failure_reason = "graph fallback failed: " + graph_result.failure_reason;
+          return false;
+        }
+
+        std::vector<moveit::core::RobotState> trajectory_states;
+        trajectory_states.reserve(graph_result.chain.size());
+        for (const auto& graph_candidate : graph_result.chain) {
+          trajectory_states.push_back(graph_candidate.state);
+        }
+        if (trajectory_states.size() < 2) {
+          failure_reason = "graph fallback produced too few trajectory states.";
+          return false;
+        }
+
+        auto trajectory = assembleStateTrajectory(trajectory_states, config_, robot_model_);
+        std::string validation_failure;
+        if (!validateRobotTrajectory(
+              trajectory,
+              trajectory_states.front(),
+              planning_scene,
+              joint_model_group_,
+              config_,
+              &points[segment_index],
+              &points[segment_index + 1],
+              &validation_failure)) {
+          failure_reason = "graph fallback rejected by final validation: " + validation_failure + ".";
+          return false;
+        }
+
+        candidate.start_state = std::make_shared<moveit::core::RobotState>(trajectory_states.front());
+        candidate.end_state = std::make_shared<moveit::core::RobotState>(trajectory_states.back());
+        candidate.trajectory = std::move(trajectory);
+        candidate.pose_index = pose_index;
+        candidate.fraction = 1.0;
+        candidate.cost = start_pose.score + end_pose.score +
+                         jointSequenceLength(trajectory_states, joint_model_group_) +
+                         start_state.distance(trajectory_states.front(), joint_model_group_) * 0.05;
+        return true;
+      };
+
+    std::string last_start_failure;
+    std::string last_cartesian_failure;
+    std::string last_graph_failure;
     for (std::size_t pose_index = 0; pose_index < pose_pairs.size(); ++pose_index) {
       const auto& pose_pair = pose_pairs[pose_index];
       const auto& start_pose = start_pose_candidates[pose_pair.start_index];
@@ -836,7 +1026,7 @@ bool WeldStrategyPlanner::tryParallelCartesianSegments(
           config_.end_effector_link,
           config_.ik_timeout);
         if (!found_ik) {
-          last_failure = "Raw IK failed at segment start.";
+          last_start_failure = "Raw IK failed at segment start.";
           continue;
         }
         ++output.raw_ik_successes;
@@ -852,7 +1042,7 @@ bool WeldStrategyPlanner::tryParallelCartesianSegments(
             } else {
               ++output.start_collision_rejections;
             }
-            last_failure = "Start IK rejected: " + validity_failure + ".";
+            last_start_failure = "Start IK rejected: " + validity_failure + ".";
             continue;
           }
         }
@@ -870,6 +1060,21 @@ bool WeldStrategyPlanner::tryParallelCartesianSegments(
 
         ++output.cartesian_attempts;
         std::vector<moveit::core::RobotStatePtr> cartesian_states;
+        std::string cartesian_validity_failure;
+        auto cartesian_validity_callback =
+          [&](moveit::core::RobotState* robot_state,
+              const moveit::core::JointModelGroup* group,
+              const double* joint_group_variable_values) {
+          if (robot_state == nullptr || group == nullptr || joint_group_variable_values == nullptr) {
+            cartesian_validity_failure = "Cartesian validity callback received an invalid state.";
+            return false;
+          }
+          robot_state->setJointGroupPositions(group, joint_group_variable_values);
+          robot_state->update();
+          std::lock_guard<std::mutex> lock(planning_scene_mutex);
+          cartesian_validity_failure = describeStateValidityFailure(*robot_state, planning_scene, group);
+          return cartesian_validity_failure.empty();
+        };
         auto fraction = moveit::core::CartesianInterpolator::computeCartesianPath(
           &ik_state,
           joint_model_group_,
@@ -879,13 +1084,33 @@ bool WeldStrategyPlanner::tryParallelCartesianSegments(
           true,
           max_step,
           precision,
-          validity_callback,
+          cartesian_validity_callback,
           kinematics::KinematicsQueryOptions());
         const double fraction_value = static_cast<double>(fraction);
         if (fraction_value < min_fraction || cartesian_states.empty()) {
           std::ostringstream stream;
           stream << "Cartesian fraction " << fraction_value << " below required " << min_fraction << ".";
-          last_failure = stream.str();
+          if (!cartesian_validity_failure.empty()) {
+            stream << " Last validity failure: " << cartesian_validity_failure << ".";
+          }
+          last_cartesian_failure = stream.str();
+          ++output.cartesian_fraction_failures;
+          if (output.graph_fallback_attempts < graph_fallback_limit) {
+            ++output.graph_fallback_attempts;
+            SegmentCandidate graph_candidate;
+            std::string graph_failure;
+            if (try_graph_cartesian_segment(
+                  start_pose, end_pose, ik_state, pose_index, graph_candidate, graph_failure)) {
+              output.candidates.push_back(std::move(graph_candidate));
+              ++output.graph_fallback_successes;
+              ++output.cartesian_successes;
+              if (output.candidates.size() >= solution_limit) {
+                break;
+              }
+            } else {
+              last_graph_failure = graph_failure;
+            }
+          }
           continue;
         }
 
@@ -898,7 +1123,8 @@ bool WeldStrategyPlanner::tryParallelCartesianSegments(
           }
         }
         if (trajectory_states.size() < 2) {
-          last_failure = "Cartesian interpolation produced no motion states.";
+          last_cartesian_failure = "Cartesian interpolation produced no motion states.";
+          ++output.cartesian_empty_failures;
           continue;
         }
 
@@ -908,13 +1134,15 @@ bool WeldStrategyPlanner::tryParallelCartesianSegments(
               end_pose.pose,
               std::max(0.003, config_.max_tcp_line_error * 2.0),
               std::max(0.03, config_.max_orientation_error))) {
-          last_failure = "Cartesian path endpoint is not close enough to the requested segment end pose.";
+          last_cartesian_failure = "Cartesian path endpoint is not close enough to the requested segment end pose.";
+          ++output.cartesian_endpoint_failures;
           continue;
         }
 
         auto trajectory = assembleStateTrajectory(trajectory_states, config_, robot_model_);
         if (trajectory.joint_trajectory.points.empty()) {
-          last_failure = "Cartesian segment trajectory is empty after assembly.";
+          last_cartesian_failure = "Cartesian segment trajectory is empty after assembly.";
+          ++output.cartesian_empty_failures;
           continue;
         }
 
@@ -930,7 +1158,8 @@ bool WeldStrategyPlanner::tryParallelCartesianSegments(
                 &points[segment_index],
                 &points[segment_index + 1],
                 &validation_failure)) {
-            last_failure = "Cartesian segment rejected by final validation: " + validation_failure + ".";
+            last_cartesian_failure = "Cartesian segment rejected by final validation: " + validation_failure + ".";
+            ++output.cartesian_validation_failures;
             continue;
           }
         }
@@ -976,9 +1205,21 @@ bool WeldStrategyPlanner::tryParallelCartesianSegments(
              << ", start_bounds_rejections=" << output.start_bounds_rejections
              << ", start_collision_rejections=" << output.start_collision_rejections
              << ", duplicate_start_rejections=" << output.duplicate_start_rejections
-             << ", cartesian_successes=" << output.cartesian_successes << "/" << output.cartesian_attempts;
-      if (!last_failure.empty()) {
-        stream << ". Last failure: " << last_failure;
+             << ", cartesian_successes=" << output.cartesian_successes << "/" << output.cartesian_attempts
+             << ", cartesian_fraction_failures=" << output.cartesian_fraction_failures
+             << ", cartesian_empty_failures=" << output.cartesian_empty_failures
+             << ", cartesian_endpoint_failures=" << output.cartesian_endpoint_failures
+             << ", cartesian_validation_failures=" << output.cartesian_validation_failures
+             << ", graph_fallback_successes=" << output.graph_fallback_successes << "/"
+             << output.graph_fallback_attempts;
+      if (!last_start_failure.empty()) {
+        stream << ". Last start failure: " << last_start_failure;
+      }
+      if (!last_cartesian_failure.empty()) {
+        stream << ". Last Cartesian failure: " << last_cartesian_failure;
+      }
+      if (!last_graph_failure.empty()) {
+        stream << ". Last graph fallback failure: " << last_graph_failure;
       }
       output.failure_reason = stream.str();
     }
@@ -986,34 +1227,46 @@ bool WeldStrategyPlanner::tryParallelCartesianSegments(
   };
 
   std::vector<SegmentResult> segment_results(segment_count);
-  std::atomic_size_t next_segment{ 0 };
-  const std::size_t worker_count = std::min<std::size_t>(
-    segment_count,
-    static_cast<std::size_t>(std::max(1, config_.parallel_cartesian_threads)));
-  std::vector<std::thread> workers;
-  workers.reserve(worker_count);
-  for (std::size_t worker = 0; worker < worker_count; ++worker) {
-    workers.emplace_back([&]() {
-      while (true) {
-        const std::size_t segment_index = next_segment.fetch_add(1);
-        if (segment_index >= segment_count) {
-          break;
-        }
-        segment_results[segment_index] = solve_segment(segment_index);
+  if (config_.ordered_segment_search) {
+    for (std::size_t segment_index = 0; segment_index < segment_count; ++segment_index) {
+      segment_results[segment_index] = solve_segment(segment_index);
+      result.report.candidate_counts.push_back(segment_results[segment_index].candidates.size());
+      if (!segment_results[segment_index].success) {
+        result.report.failed_segment = segment_results[segment_index].segment_index;
+        result.report.failure_reason = segment_results[segment_index].failure_reason;
+        return false;
       }
-    });
-  }
-  for (auto& worker : workers) {
-    worker.join();
-  }
+    }
+  } else {
+    std::atomic_size_t next_segment{ 0 };
+    const std::size_t worker_count = std::min<std::size_t>(
+      segment_count,
+      static_cast<std::size_t>(std::max(1, config_.parallel_cartesian_threads)));
+    std::vector<std::thread> workers;
+    workers.reserve(worker_count);
+    for (std::size_t worker = 0; worker < worker_count; ++worker) {
+      workers.emplace_back([&]() {
+        while (true) {
+          const std::size_t segment_index = next_segment.fetch_add(1);
+          if (segment_index >= segment_count) {
+            break;
+          }
+          segment_results[segment_index] = solve_segment(segment_index);
+        }
+      });
+    }
+    for (auto& worker : workers) {
+      worker.join();
+    }
 
-  result.report.candidate_counts.reserve(segment_count);
-  for (const auto& segment_result : segment_results) {
-    result.report.candidate_counts.push_back(segment_result.candidates.size());
-    if (!segment_result.success) {
-      result.report.failed_segment = segment_result.segment_index;
-      result.report.failure_reason = segment_result.failure_reason;
-      return false;
+    result.report.candidate_counts.reserve(segment_count);
+    for (const auto& segment_result : segment_results) {
+      result.report.candidate_counts.push_back(segment_result.candidates.size());
+      if (!segment_result.success) {
+        result.report.failed_segment = segment_result.segment_index;
+        result.report.failure_reason = segment_result.failure_reason;
+        return false;
+      }
     }
   }
 

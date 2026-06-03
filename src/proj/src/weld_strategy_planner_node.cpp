@@ -179,6 +179,14 @@ public:
       declareOrGet<int>(*this, "cartesian_connection_beam_width", config_.cartesian_connection_beam_width);
     config_.cartesian_min_fraction =
       declareOrGet<double>(*this, "cartesian_min_fraction", config_.cartesian_min_fraction);
+    config_.ordered_segment_search =
+      declareOrGet<bool>(*this, "ordered_segment_search", config_.ordered_segment_search);
+    config_.max_graph_fallback_attempts_per_segment = declareOrGet<int>(
+      *this, "max_graph_fallback_attempts_per_segment", config_.max_graph_fallback_attempts_per_segment);
+    config_.graph_fallback_max_pose_candidates =
+      declareOrGet<int>(*this, "graph_fallback_max_pose_candidates", config_.graph_fallback_max_pose_candidates);
+    config_.graph_fallback_max_intervals =
+      declareOrGet<int>(*this, "graph_fallback_max_intervals", config_.graph_fallback_max_intervals);
 
     display_trajectory_pub_ = create_publisher<moveit_msgs::msg::DisplayTrajectory>(output_trajectory_topic_, 10);
     marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(

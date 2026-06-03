@@ -201,7 +201,15 @@ std::vector<IKCandidate> IKCandidateGenerator::generateIKCandidates(const std::v
     for (int attempt = 0; attempt < attempts; ++attempt) {
       moveit::core::RobotState state(seed_state);
       if (attempt > 0) {
-        state.setToRandomPositionsNearBy(joint_model_group_, seed_state, config_.random_seed_distance);
+        if (attempt % 4 == 0) {
+          state.setToRandomPositions(joint_model_group_);
+        } else if (attempt % 4 == 1) {
+          state.setToRandomPositionsNearBy(joint_model_group_, seed_state, config_.random_seed_distance);
+        } else if (attempt % 4 == 2) {
+          state.setToRandomPositionsNearBy(joint_model_group_, seed_state, config_.random_seed_distance * 2.0);
+        } else {
+          state.setToRandomPositionsNearBy(joint_model_group_, seed_state, config_.random_seed_distance * 0.5);
+        }
         state.update();
       }
 

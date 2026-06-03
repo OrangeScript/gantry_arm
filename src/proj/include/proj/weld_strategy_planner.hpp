@@ -26,7 +26,7 @@ struct WeldPlannerConfig
   double tcp_sample_step{ 0.02 };
   double ik_timeout{ 0.1 };
   int max_candidates_per_layer{ 12 };
-  int ik_attempts_per_pose{ 10 };
+  int ik_attempts_per_pose{ 8 };
   double random_seed_distance{ 2.5 };
 
   std::vector<double> roll_samples{ 0.0, 1.57079632679, -1.57079632679, 3.14159265359 };
@@ -59,10 +59,14 @@ struct WeldPlannerConfig
   bool enable_parallel_cartesian_segments{ true };
   bool enable_legacy_fallback_after_parallel{ false };
   int parallel_cartesian_threads{ 4 };
-  int max_cartesian_segment_pose_attempts{ 72 };
-  int max_cartesian_segment_solutions{ 6 };
+  int max_cartesian_segment_pose_attempts{ 64 };
+  int max_cartesian_segment_solutions{ 3 };
   int cartesian_connection_beam_width{ 4 };
   double cartesian_min_fraction{ 0.999 };
+  bool ordered_segment_search{ true };
+  int max_graph_fallback_attempts_per_segment{ 1 };
+  int graph_fallback_max_pose_candidates{ 12 };
+  int graph_fallback_max_intervals{ 6 };
 };
 
 struct WeldSample

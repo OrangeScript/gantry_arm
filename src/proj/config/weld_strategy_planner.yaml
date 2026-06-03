@@ -21,7 +21,7 @@ weld_strategy_planner_node:
     tcp_sample_step: 0.02
     ik_timeout: 0.1
     max_candidates_per_layer: 12
-    ik_attempts_per_pose: 10
+    ik_attempts_per_pose: 8
     random_seed_distance: 2.5
 
     roll_samples: [0.0, 0.78539816339, -0.78539816339, 1.57079632679, -1.57079632679, 2.35619449019, -2.35619449019, 3.14159265359]
@@ -52,7 +52,11 @@ weld_strategy_planner_node:
     enable_parallel_cartesian_segments: true
     enable_legacy_fallback_after_parallel: false
     parallel_cartesian_threads: 4
-    max_cartesian_segment_pose_attempts: 144
-    max_cartesian_segment_solutions: 6
+    max_cartesian_segment_pose_attempts: 64
+    max_cartesian_segment_solutions: 3
     cartesian_connection_beam_width: 4
     cartesian_min_fraction: 0.999
+    ordered_segment_search: true
+    max_graph_fallback_attempts_per_segment: 1
+    graph_fallback_max_pose_candidates: 12
+    graph_fallback_max_intervals: 6
