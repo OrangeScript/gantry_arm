@@ -1,0 +1,12 @@
+# Default initial positions for gantry_arm's ros2_control fake system
+
+initial_positions:
+  arm_1: 0
+  arm_2: 0
+  arm_3: 0
+  arm_4: 0
+  arm_5: 0
+  arm_torch: 0
+  base_gantry: 0
+  gantry_virtual: 0
+  virtual_gantry: 0

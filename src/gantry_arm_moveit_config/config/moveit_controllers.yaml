@@ -1,0 +1,22 @@
+# MoveIt uses this configuration for controller management
+
+moveit_controller_manager: moveit_simple_controller_manager/MoveItSimpleControllerManager
+
+moveit_simple_controller_manager:
+  controller_names:
+    - whole_controller
+
+  whole_controller:
+    type: FollowJointTrajectory
+    joints:
+      - base_gantry
+      - gantry_virtual
+      - virtual_gantry
+      - arm_1
+      - arm_2
+      - arm_3
+      - arm_4
+      - arm_5
+      - arm_torch
+    action_ns: follow_joint_trajectory
+    default: true
